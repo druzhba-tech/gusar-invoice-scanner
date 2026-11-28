@@ -87,7 +87,7 @@ class _SupplierPaymentSheetState extends State<SupplierPaymentSheet> {
   Future<void> _loadSuppliers() async {
     setState(() => _isLoadingSuppliers = true);
     try {
-      final list = await _api.getSuppliers();
+      final list = await _api.getSuppliers(forceRefresh: true);
       if (mounted) {
         setState(() {
           _allSuppliers = list;

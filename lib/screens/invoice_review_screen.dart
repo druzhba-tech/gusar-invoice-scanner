@@ -57,7 +57,7 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> {
       }).catchError((_) {});
     }
     // Фоновая загрузка контрагентов при входе в накладную
-    _api.getSuppliers().then((_) {
+    _api.getSuppliers(forceRefresh: true).then((_) {
       if (mounted) setState(() {});
     }).catchError((_) {});
   }
@@ -1324,7 +1324,8 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> {
   // 7. Выбор контрагента из базы магазина на gusar.tj
   void _showCounterpartyPicker() {
     final searchCtrl = TextEditingController();
-    bool isSyncing = _api.cachedSuppliers.isEmpty;
+    bool isSyncing = true;
+    bool hasStartedSync = false;
     List<Supplier> suppliersList = List.from(_api.cachedSuppliers);
 
     showModalBottomSheet(
@@ -1334,8 +1335,9 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> {
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
       builder: (modalCtx) => StatefulBuilder(
         builder: (ctx, setModalState) {
-          if (isSyncing && suppliersList.isEmpty) {
-            _api.getSuppliers().then((sups) {
+          if (!hasStartedSync) {
+            hasStartedSync = true;
+            _api.getSuppliers(forceRefresh: true).then((sups) {
               if (modalCtx.mounted) {
                 setModalState(() {
                   isSyncing = false;

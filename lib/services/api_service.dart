@@ -802,7 +802,7 @@ class ApiService {
         } catch (_) {}
 
         // Фоновая подгрузка каталога товаров и поставщиков без блокировки входа
-        getSuppliers(forceRefresh: false).catchError((_) => <Supplier>[]);
+        getSuppliers(forceRefresh: true).catchError((_) => <Supplier>[]);
         getProducts(forceRefresh: false).catchError((_) => <Product>[]);
 
         return {
@@ -1530,7 +1530,7 @@ class ApiService {
     }
 
     final localJson = prefs.getString('cached_suppliers_list');
-    if (localJson != null && _cachedSuppliers.isEmpty && !forceRefresh) {
+    if (localJson != null && _cachedSuppliers.isEmpty) {
       try {
         final list = jsonDecode(localJson) as List;
         final sups = list
@@ -1539,7 +1539,9 @@ class ApiService {
             .toList();
         if (sups.isNotEmpty) {
           _cachedSuppliers = sups;
-          return _cachedSuppliers;
+          if (!forceRefresh) {
+            return _cachedSuppliers;
+          }
         }
       } catch (_) {}
     }
@@ -1946,13 +1948,16 @@ class ApiService {
 
     Supplier? created;
     try {
+      final cleanContact = contact?.trim();
+      final cleanAddress = address?.trim();
+      final cleanInn = inn?.trim();
       final response = await _dio.post('/api/suppliers', data: {
         'name': cleanName,
-        'contact': contact?.trim(),
-        'address': address?.trim(),
-        'inn': inn?.trim(),
+        if (cleanContact != null && cleanContact.isNotEmpty) 'contact': cleanContact,
+        if (cleanAddress != null && cleanAddress.isNotEmpty) 'address': cleanAddress,
+        if (cleanInn != null && cleanInn.isNotEmpty) 'inn': cleanInn,
         'store_id': currentStoreId,
-      }).timeout(const Duration(seconds: 8));
+      }).timeout(const Duration(seconds: 15));
 
       if (response.statusCode == 200 || response.statusCode == 201) {
         final data = response.data is Map ? (response.data['supplier'] ?? response.data['data'] ?? response.data) : response.data;
@@ -1968,6 +1973,15 @@ class ApiService {
         final relogOk = await _trySilentReLogin();
         if (relogOk) {
           return createSupplier(name, contact: contact, address: address, inn: inn);
+        }
+      } else if (e.response?.statusCode == 409) {
+        // Контрагент уже существует на сервере — обновляем кэш с сервера и возвращаем его
+        final refreshed = await getSuppliers(forceRefresh: true);
+        for (final s in refreshed) {
+          final sSimple = s.name.toLowerCase().replaceAll(RegExp(r'["«»„“\s]+'), '');
+          if (sSimple.isNotEmpty && sSimple == cleanSimple) {
+            return s;
+          }
         }
       }
     } catch (e) {
@@ -2146,7 +2160,7 @@ class ApiService {
     if (!fastOnly) {
       try {
         await Future.wait([
-          getSuppliers(forceRefresh: false).catchError((_) => <Supplier>[]),
+          getSuppliers(forceRefresh: true).catchError((_) => <Supplier>[]),
           getProducts(forceRefresh: false).catchError((_) => <Product>[]),
         ]);
         if (_cachedProducts.isNotEmpty) {
