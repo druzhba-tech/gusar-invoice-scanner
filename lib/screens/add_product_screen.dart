@@ -209,25 +209,30 @@ class _AddProductScreenState extends State<AddProductScreen> {
         continue;
       }
 
+      // СТРОГО только весовые товары (кг / isWeighted / pluCode), никогда не берём article штучных товаров!
+      final isWeightItem = p.isWeighted || p.unit == 'кг' || (p.pluCode != null && p.pluCode!.isNotEmpty);
+      if (!isWeightItem) continue;
+
       int? cand;
       // 1. Разрешённый PLU
       if (p.pluCode != null && p.pluCode!.isNotEmpty) {
         cand = int.tryParse(p.pluCode!);
       }
-      // 2. Колонка article из базы данных gusar.tj
-      if (cand == null && p.article != null && RegExp(r'^\d{1,5}$').hasMatch(p.article!.trim())) {
+      // 2. Колонка article из базы данных gusar.tj (только для весовых, до 4 цифр)
+      if (cand == null && p.article != null && RegExp(r'^\d{1,4}$').hasMatch(p.article!.trim())) {
         cand = int.tryParse(p.article!.trim());
       }
       // 3. Штрихкод весов или короткий числовой код
-      if (cand == null && (p.isWeighted || p.unit == 'кг')) {
-        if (p.barcode != null && RegExp(r'^\d{1,5}$').hasMatch(p.barcode!.trim())) {
-          cand = int.tryParse(p.barcode!.trim());
-        } else if (p.barcode != null && p.barcode!.length == 13 && (p.barcode!.startsWith('20') || p.barcode!.startsWith('21'))) {
-          cand = int.tryParse(p.barcode!.substring(2, 7));
+      if (cand == null && p.barcode != null) {
+        final bc = p.barcode!.trim();
+        if (RegExp(r'^\d{1,4}$').hasMatch(bc)) {
+          cand = int.tryParse(bc);
+        } else if ((bc.length == 7 || bc.length == 13) && (bc.startsWith('20') || bc.startsWith('21') || bc.startsWith('00'))) {
+          cand = int.tryParse(bc.substring(2, 7));
         }
       }
 
-      if (cand != null && cand > maxPlu && cand < 99999) {
+      if (cand != null && cand > maxPlu && cand <= 9999) {
         maxPlu = cand;
       }
     }
@@ -240,15 +245,22 @@ class _AddProductScreenState extends State<AddProductScreen> {
     return (maxPlu + 1).toString();
   }
 
-  // Генерация следующего номера для весов (7-значный внутренний штрихкод стандарта gusar.tj: 20XXXXX)
+  // Генерация следующего номера для весов (синхронизировано с сервером gusar.tj)
   void _generateNextPlu() {
-    final nextPlu = _calculateNextPlu();
-    final pluNum = int.tryParse(nextPlu) ?? 1;
-    final scaleBarcode7 = '20${pluNum.toString().padLeft(5, '0')}';
+    final fallbackPlu = _calculateNextPlu();
+    final fallbackNum = int.tryParse(fallbackPlu) ?? 1;
     setState(() {
-      _pluCtrl.text = nextPlu;
-      _barcodeCtrl.text = scaleBarcode7;
+      _pluCtrl.text = fallbackPlu;
+      _barcodeCtrl.text = '20${fallbackNum.toString().padLeft(5, '0')}';
     });
+    _api.getNextScalePlu().then((serverNextPlu) {
+      if (!mounted) return;
+      final scaleBarcode7 = '20${serverNextPlu.toString().padLeft(5, '0')}';
+      setState(() {
+        _pluCtrl.text = serverNextPlu.toString();
+        _barcodeCtrl.text = scaleBarcode7;
+      });
+    }).catchError((_) {});
   }
 
   // Выбор фото (встроенная камера 1:1 или галерея) с обрезкой до 1:1 (квадрат)

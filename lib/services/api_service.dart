@@ -967,44 +967,74 @@ class ApiService {
     return _cachedProducts;
   }
 
-  // Расчёт следующего номера PLU для весов (синхронизировано с базой gusar.tj)
+  // Расчёт следующего номера PLU для весов (синхронизировано с сервером gusar.tj)
   Future<int> getNextScalePlu({int? storeId}) async {
     final targetStoreId = storeId ?? currentStoreId;
+    int maxPlu = 0;
+
+    // 1. Запрашиваем актуальный список весовых товаров с сервера (истинный plu_no из PostgreSQL)
+    if (targetStoreId > 0) {
+      try {
+        final resp = await _dio
+            .get('/api/store/$targetStoreId/scales/weighted-products')
+            .timeout(const Duration(seconds: 4));
+        if (resp.statusCode == 200 && resp.data is Map) {
+          final rawList = (resp.data as Map)['products'];
+          if (rawList is List) {
+            for (final item in rawList) {
+              if (item is Map) {
+                final pluVal = int.tryParse(item['plu_no']?.toString() ?? '');
+                if (pluVal != null && pluVal > maxPlu && pluVal <= 9999) {
+                  maxPlu = pluVal;
+                }
+              }
+            }
+            if (maxPlu > 0) {
+              if (targetStoreId == 2 && maxPlu < 589) maxPlu = 589;
+              return maxPlu + 1;
+            }
+          }
+        }
+      } catch (_) {
+        // Fallback к локальному кэшу при отсутствии сети
+      }
+    }
+
     if (_cachedProducts.isEmpty) {
       await getProducts();
     }
 
-    int maxPlu = 0;
     for (var p in _cachedProducts) {
-      // Фильтрация по магазину (если магазин привязан)
       if (targetStoreId > 0 && p.storeId > 0 && p.storeId != targetStoreId) {
         continue;
       }
 
+      // СТРОГО только весовые товары (кг / isWeighted / pluCode), никогда не берём article штучных товаров!
+      final isWeightItem = p.isWeighted || p.unit == 'кг' || (p.pluCode != null && p.pluCode!.isNotEmpty);
+      if (!isWeightItem) continue;
+
       int? cand;
-      // 1. Проверяем разрешённый PLU
       if (p.pluCode != null && p.pluCode!.isNotEmpty) {
         cand = int.tryParse(p.pluCode!);
       }
-      // 2. Проверяем колонку article из базы данных
-      if (cand == null && p.article != null && RegExp(r'^\d{1,5}$').hasMatch(p.article!.trim())) {
+      if (cand == null && p.article != null && RegExp(r'^\d{1,4}$').hasMatch(p.article!.trim())) {
         cand = int.tryParse(p.article!.trim());
       }
-      // 3. Проверяем штрихкод весов (7-значный 20XXXXX или 13-значный 20/21/00) или короткий числовой штрихкод
-      if (cand == null && (p.isWeighted || p.unit == 'кг')) {
-        if (p.barcode != null && RegExp(r'^\d{1,5}$').hasMatch(p.barcode!.trim())) {
-          cand = int.tryParse(p.barcode!.trim());
-        } else if (p.barcode != null && (p.barcode!.length == 7 || p.barcode!.length == 13) && (p.barcode!.startsWith('20') || p.barcode!.startsWith('21') || p.barcode!.startsWith('00'))) {
-          cand = int.tryParse(p.barcode!.substring(2, 7));
+      if (cand == null && p.barcode != null) {
+        final bc = p.barcode!.trim();
+        if (RegExp(r'^\d{1,4}$').hasMatch(bc)) {
+          cand = int.tryParse(bc);
+        } else if ((bc.length == 7 || bc.length == 13) && (bc.startsWith('20') || bc.startsWith('21') || bc.startsWith('00'))) {
+          cand = int.tryParse(bc.substring(2, 7));
         }
       }
 
-      if (cand != null && cand > maxPlu && cand < 99999) {
+      if (cand != null && cand > maxPlu && cand <= 9999) {
         maxPlu = cand;
       }
     }
 
-    // Для Мағозаи Арзон (store_id = 2) гарантируем базу не менее 589 (максимальный занятый номер весов в базе)
+    // Для Мағозаи Арзон (store_id = 2) гарантируем базу не менее 589
     if (targetStoreId == 2 && maxPlu < 589) {
       maxPlu = 589;
     }
@@ -2738,6 +2768,8 @@ class ApiService {
       final String effectivePaymentSource = paid > 0
           ? (document.paymentSource.trim().isNotEmpty ? document.paymentSource.trim() : 'cash_drawer')
           : 'unpaid';
+      final nowIso = DateTime.now().toIso8601String();
+      final paperDateStr = document.invoiceDate.toIso8601String().substring(0, 10);
       final purchasePayload = {
         'store_id': jwtLockedStoreId ?? currentStoreId,
         'supplier_id': verifiedSupplierId,
@@ -2745,7 +2777,9 @@ class ApiService {
         'invoice_no': cleanInvNum,
         'incoming_invoice_number': cleanIncoming,
         'incoming_number': cleanIncoming,
-        'date': document.invoiceDate.toIso8601String(),
+        'incoming_date': paperDateStr,
+        // Дата поступления в базу магазина — реальное текущее время, чтобы накладная всегда была сверху!
+        'date': nowIso,
         'total_amount': double.parse(total.toStringAsFixed(2)),
         // Сумма оплаты и остаток долга по накладной
         'paid_amount': isDebt ? 0.0 : double.parse(paid.toStringAsFixed(2)),
@@ -2758,7 +2792,7 @@ class ApiService {
         'payment_source': effectivePaymentSource,
         'source': effectivePaymentSource,
         'idempotencyKey': 'gscan_${jwtLockedStoreId ?? currentStoreId}_${document.id}',
-        'notes': 'Накладная №$cleanInvNum (Вх. №: $cleanIncoming) от ${document.invoiceDate.toIso8601String().substring(0, 10)} (Поставщик: ${document.supplierName}) [${isDebt ? "В ДОЛГ: ${debtAmount.toStringAsFixed(2)} TJS" : (debtAmount > 0.001 ? "ОПЛАЧЕНО: ${paid.toStringAsFixed(2)} TJS, ДОЛГ: ${debtAmount.toStringAsFixed(2)} TJS" : "ОПЛАЧЕНО ПОЛНОСТЬЮ: ${paid.toStringAsFixed(2)} TJS")}]',
+        'notes': 'Накладная №$cleanInvNum (Вх. №: $cleanIncoming от $paperDateStr) (Поставщик: ${document.supplierName}) [${isDebt ? "В ДОЛГ: ${debtAmount.toStringAsFixed(2)} TJS" : (debtAmount > 0.001 ? "ОПЛАЧЕНО: ${paid.toStringAsFixed(2)} TJS, ДОЛГ: ${debtAmount.toStringAsFixed(2)} TJS" : "ОПЛАЧЕНО ПОЛНОСТЬЮ: ${paid.toStringAsFixed(2)} TJS")}]',
         'items': itemsPayload,
       };
 
