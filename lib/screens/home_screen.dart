@@ -1508,6 +1508,9 @@ class _HomeScreenState extends State<HomeScreen> {
     );
 
     if (result == true) {
+      if (!doc.isSynchronized && doc.serverPurchaseId != null && doc.serverPurchaseId! > 0) {
+        await _api.deletePendingDraftOnServer(doc.serverPurchaseId!);
+      }
       await _storage.deleteInvoice(doc.id);
       await _loadData();
       if (mounted) {
@@ -1639,6 +1642,12 @@ class _HomeScreenState extends State<HomeScreen> {
     if (doc.isSynchronized) {
       statusColor = const Color(0xFF10B981);
       statusText = 'Оприходовано';
+    } else if (doc.serverPurchaseId != null && doc.unmatchedCount > 0) {
+      statusColor = const Color(0xFFF59E0B);
+      statusText = '⏳ На сервере • привязка';
+    } else if (doc.serverPurchaseId != null) {
+      statusColor = const Color(0xFF38BDF8);
+      statusText = '⏳ В ожидании (на сервере)';
     } else if (doc.unmatchedCount > 0) {
       statusColor = const Color(0xFFF59E0B);
       statusText = 'Требует привязки';

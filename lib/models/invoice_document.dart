@@ -27,6 +27,7 @@ class InvoiceDocument {
   List<String> discrepancyPhotos;
   DocumentStatus status;
   bool isSynchronized;
+  int? serverPurchaseId;
   DateTime createdAt;
 
   InvoiceDocument({
@@ -47,6 +48,7 @@ class InvoiceDocument {
     this.discrepancyPhotos = const [],
     this.status = DocumentStatus.draft,
     this.isSynchronized = false,
+    this.serverPurchaseId,
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
@@ -94,11 +96,14 @@ class InvoiceDocument {
       'discrepancy_photos': discrepancyPhotos,
       'status': status.name,
       'is_synchronized': isSynchronized ? 1 : 0,
+      'server_purchase_id': serverPurchaseId,
       'created_at': createdAt.toIso8601String(),
     };
   }
 
   factory InvoiceDocument.fromJson(Map<String, dynamic> json) {
+    final rawSrvId = json['server_purchase_id'];
+    final int? parsedSrvId = rawSrvId is int ? rawSrvId : int.tryParse(rawSrvId?.toString() ?? '');
     return InvoiceDocument(
       id: json['id'] ?? '',
       storeId: json['store_id'] ?? 3,
@@ -126,6 +131,7 @@ class InvoiceDocument {
         orElse: () => DocumentStatus.draft,
       ),
       isSynchronized: json['is_synchronized'] == 1 || json['is_synchronized'] == true,
+      serverPurchaseId: parsedSrvId,
       createdAt: json['created_at'] != null 
           ? DateTime.tryParse(json['created_at']) ?? DateTime.now() 
           : DateTime.now(),

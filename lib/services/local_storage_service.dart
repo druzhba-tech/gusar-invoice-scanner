@@ -26,7 +26,7 @@ class LocalStorageService {
 
     final db = await openDatabase(
       path,
-      version: 4,
+      version: 5,
       onCreate: (db, version) async {
         // Таблица локальных документов накладных
         await db.execute('''
@@ -45,6 +45,7 @@ class LocalStorageService {
             page_photos_json TEXT,
             status TEXT,
             is_synchronized INTEGER,
+            server_purchase_id INTEGER,
             created_at TEXT,
             account_username TEXT
           )
@@ -78,6 +79,9 @@ class LocalStorageService {
           await db.execute('ALTER TABLE invoices ADD COLUMN account_username TEXT;');
         } catch (_) {}
         try {
+          await db.execute('ALTER TABLE invoices ADD COLUMN server_purchase_id INTEGER;');
+        } catch (_) {}
+        try {
           await db.execute('ALTER TABLE products_cache ADD COLUMN payload_json TEXT;');
         } catch (_) {}
         try {
@@ -96,6 +100,9 @@ class LocalStorageService {
     } catch (_) {}
     try {
       await db.execute('ALTER TABLE invoices ADD COLUMN account_username TEXT;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE invoices ADD COLUMN server_purchase_id INTEGER;');
     } catch (_) {}
     try {
       await db.execute('ALTER TABLE products_cache ADD COLUMN payload_json TEXT;');
@@ -227,6 +234,7 @@ class LocalStorageService {
         'page_photos_json': jsonEncode(doc.pagePhotos),
         'status': doc.status.name,
         'is_synchronized': doc.isSynchronized ? 1 : 0,
+        'server_purchase_id': doc.serverPurchaseId,
         'created_at': doc.createdAt.toIso8601String(),
         'account_username': (doc.accountUsername ?? '').trim().toLowerCase(),
       },
@@ -269,7 +277,7 @@ class LocalStorageService {
             "invoice_date, total_amount, paid_amount, payment_source, "
             "CASE WHEN LENGTH(items_json) > 1500000 THEN '' ELSE items_json END AS items_json, "
             "CASE WHEN LENGTH(page_photos_json) > 100000 THEN '[]' ELSE page_photos_json END AS page_photos_json, "
-            "status, is_synchronized, created_at, account_username "
+            "status, is_synchronized, server_purchase_id, created_at, account_username "
             "FROM invoices WHERE id = ? LIMIT 1",
             [docId],
           );
@@ -344,6 +352,8 @@ class LocalStorageService {
           final createdDate = DateTime.tryParse(r['created_at']?.toString() ?? '') ?? docDate;
           final rowUser = (r['account_username']?.toString() ?? '').trim().toLowerCase();
           final isSyncedRow = r['is_synchronized'] == 1 || r['is_synchronized'] == true;
+          final rawSrvId = r['server_purchase_id'];
+          final int? parsedSrvId = rawSrvId is int ? rawSrvId : int.tryParse(rawSrvId?.toString() ?? '');
 
           // Изоляция офлайн-черновиков между разными аккаунтами на одном устройстве
           if (cleanAcc.isNotEmpty && !isSyncedRow && rowUser.isNotEmpty && rowUser != cleanAcc) {
@@ -371,6 +381,7 @@ class LocalStorageService {
               orElse: () => DocumentStatus.draft,
             ),
             isSynchronized: r['is_synchronized'] == 1 || r['is_synchronized'] == true,
+            serverPurchaseId: parsedSrvId,
             createdAt: createdDate,
           ));
         } catch (rowErr) {

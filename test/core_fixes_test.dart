@@ -153,4 +153,76 @@ void main() {
       expect(doc.toJson()['account_username'], 'testadmin');
     });
   });
+
+  group('Live Pending Draft Sync Guards (v1.4.51)', () {
+    test('InvoiceDocument preserves serverPurchaseId in toJson/fromJson', () {
+      final doc = InvoiceDocument.fromJson({
+        'id': 'doc_pending_1',
+        'store_id': 3,
+        'server_purchase_id': 1719,
+        'items': [],
+      });
+      expect(doc.serverPurchaseId, 1719);
+      expect(doc.toJson()['server_purchase_id'], 1719);
+
+      final strDoc = InvoiceDocument.fromJson({
+        'id': 'doc_pending_2',
+        'store_id': 3,
+        'server_purchase_id': '1720',
+        'items': [],
+      });
+      expect(strDoc.serverPurchaseId, 1720);
+    });
+
+    test('buildPendingPurchaseItemsPayload excludes unmatched/mock IDs and avoids name/barcode leakage', () {
+      final items = [
+        InvoiceItem(
+          id: '1',
+          rawName: 'Сок Добрый 1л',
+          quantity: 12,
+          unit: 'шт',
+          buyPrice: 11.5,
+          totalPrice: 138,
+          matchedProductId: 57801,
+          currentRetailPrice: 15.0,
+        ),
+        InvoiceItem(
+          id: '2',
+          rawName: 'Ошибочный OCR без привязки',
+          quantity: 5,
+          unit: 'шт',
+          buyPrice: 20,
+          totalPrice: 100,
+          matchedProductId: null,
+        ),
+        InvoiceItem(
+          id: '3',
+          rawName: 'Мок ID',
+          quantity: 2,
+          unit: 'шт',
+          buyPrice: 10,
+          totalPrice: 20,
+          matchedProductId: 105,
+        ),
+        InvoiceItem(
+          id: '4',
+          rawName: 'Локальный timestamp ID',
+          quantity: 1,
+          unit: 'шт',
+          buyPrice: 50,
+          totalPrice: 50,
+          matchedProductId: 1796631800000,
+        ),
+      ];
+
+      final payload = buildPendingPurchaseItemsPayload(items);
+      expect(payload.length, 1);
+      expect(payload.first['product_id'], 57801);
+      expect(payload.first['quantity'], 12.0);
+      expect(payload.first['buy_price'], 11.5);
+      expect(payload.first['retail_price'], 15.0);
+      expect(payload.first.containsKey('name'), isFalse);
+      expect(payload.first.containsKey('barcode'), isFalse);
+    });
+  });
 }

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:intl/intl.dart';
@@ -37,6 +38,9 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> {
 
   bool _isSubmitting = false;
   bool _isDuplicate = false;
+  Timer? _pendingSyncTimer;
+  bool _isPendingSyncInFlight = false;
+  bool _pendingSyncQueued = false;
 
   @override
   void initState() {
@@ -54,12 +58,57 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> {
           setState(() => _doc.invoiceNumber = nextSeq);
           _storage.saveInvoice(_doc);
         }
-      }).catchError((_) {});
+        _schedulePendingSync(immediate: true);
+      }).catchError((_) {
+        _schedulePendingSync(immediate: true);
+      });
+    } else {
+      _schedulePendingSync(immediate: true);
     }
     // Фоновая загрузка контрагентов при входе в накладную
     _api.getSuppliers(forceRefresh: true).then((_) {
       if (mounted) setState(() {});
     }).catchError((_) {});
+  }
+
+  @override
+  void dispose() {
+    _pendingSyncTimer?.cancel();
+    if (!_doc.isSynchronized && !_isSubmitting && _doc.status != DocumentStatus.synced) {
+      _api.syncPendingDraft(_doc);
+    }
+    super.dispose();
+  }
+
+  void _schedulePendingSync({bool immediate = false}) {
+    if (_doc.isSynchronized || _doc.status == DocumentStatus.synced || _isSubmitting) return;
+    _pendingSyncTimer?.cancel();
+    _pendingSyncTimer = Timer(immediate ? Duration.zero : const Duration(milliseconds: 1000), () {
+      _runPendingSync();
+    });
+  }
+
+  Future<void> _runPendingSync() async {
+    if (_doc.isSynchronized || _doc.status == DocumentStatus.synced || _isSubmitting) return;
+    if (_isPendingSyncInFlight) {
+      _pendingSyncQueued = true;
+      return;
+    }
+    _isPendingSyncInFlight = true;
+    final prevSrvId = _doc.serverPurchaseId;
+    final prevSynced = _doc.isSynchronized;
+    try {
+      await _api.syncPendingDraft(_doc);
+    } finally {
+      _isPendingSyncInFlight = false;
+      if (mounted && (prevSrvId != _doc.serverPurchaseId || prevSynced != _doc.isSynchronized)) {
+        setState(() {});
+      }
+      if (_pendingSyncQueued) {
+        _pendingSyncQueued = false;
+        _schedulePendingSync();
+      }
+    }
   }
 
   Future<void> _checkDuplicate() async {
@@ -75,6 +124,9 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> {
       try {
         InvoiceTemplateService().learnFromInvoice(_doc);
       } catch (_) {}
+    }
+    if (!_doc.isSynchronized && !_isSubmitting && _doc.status != DocumentStatus.synced) {
+      _schedulePendingSync();
     }
     if (mounted) setState(() {});
   }
@@ -1900,6 +1952,8 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> {
       _isSubmitting = true;
     });
 
+    _pendingSyncTimer?.cancel();
+    _pendingSyncQueued = false;
     await _storage.saveInvoice(_doc);
     final success = await _api.submitPurchase(_doc);
     setState(() => _isSubmitting = false);
@@ -2244,6 +2298,9 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> {
                               _doc.isDebt ? '⏳ В долг (0 TJS)' : '💳 Оплачено (${_doc.paidAmount.toStringAsFixed(2)} TJS)',
                               _doc.isDebt ? Colors.redAccent : const Color(0xFF10B981),
                             ),
+                            const SizedBox(width: 8),
+                          ] else if (_doc.serverPurchaseId != null) ...[
+                            _chip('⏳ В ожидании на сервере', const Color(0xFFF59E0B)),
                             const SizedBox(width: 8),
                           ],
                           _chip('${_doc.matchedCount}/${_doc.items.length} привязано',

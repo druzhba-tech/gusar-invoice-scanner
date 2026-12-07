@@ -20,6 +20,38 @@ int? extractStrictSequentialInvoiceNumber(String raw) {
   return parsed;
 }
 
+/// Формирует безопасный список привязанных товаров для черновика 'pending' на сервере:
+/// включает только позиции с реальным ID товара из базы (исключает непривязанные и тестовые ID).
+List<Map<String, dynamic>> buildPendingPurchaseItemsPayload(List<InvoiceItem> items) {
+  final List<Map<String, dynamic>> payload = [];
+  for (final item in items) {
+    final productId = item.matchedProductId;
+    if (productId == null ||
+        productId <= 0 ||
+        productId >= 100000000 ||
+        (productId >= 101 && productId <= 110)) {
+      continue;
+    }
+    final rawQty = item.verifiedQuantity > 0 ? item.verifiedQuantity : item.quantity;
+    final double cleanQty = double.tryParse(rawQty.toStringAsFixed(3)) ?? rawQty;
+    final double cleanBuy = item.buyPrice >= 0
+        ? (double.tryParse(item.buyPrice.toStringAsFixed(2)) ?? item.buyPrice)
+        : 0.0;
+    final double? cleanRetail = item.currentRetailPrice != null && item.currentRetailPrice! > 0
+        ? double.tryParse(item.currentRetailPrice!.toStringAsFixed(2))
+        : null;
+
+    payload.add({
+      'product_id': productId,
+      'quantity': cleanQty > 0 ? cleanQty : 1.0,
+      'buy_price': cleanBuy >= 0 ? cleanBuy : 0.0,
+      if (cleanRetail != null) 'retail_price': cleanRetail,
+      if (cleanRetail != null) 'sell_price': cleanRetail,
+    });
+  }
+  return payload;
+}
+
 class ApiService {
   static final ApiService _instance = ApiService._internal();
   factory ApiService() => _instance;
@@ -2302,6 +2334,8 @@ class ApiService {
 
     for (final p in serverPurchases) {
       final pId = p['id'] is int ? p['id'] as int : int.tryParse(p['id']?.toString() ?? '');
+      final pStatus = (p['status'] ?? 'completed').toString().trim().toLowerCase();
+      final bool isServerPending = pStatus == 'pending' || pStatus == 'draft';
       final rawInvNum = (p['invoice_number'] ?? p['invoice_no'] ?? p['number'] ?? '').toString().trim();
       final rawIncNum = (p['incoming_invoice_number'] ?? p['incoming_number'] ?? '').toString().trim();
       final notes = (p['notes'] ?? '').toString();
@@ -2349,7 +2383,11 @@ class ApiService {
 
       // А) Точное совпадение по серверному ID документа
       for (final doc in allLocalDocs) {
-        if (pId != null && (doc.id == 'srv_${targetStoreId}_$pId' || doc.id == 'srv_$pId' || doc.id == pId.toString())) {
+        if (pId != null &&
+            (doc.serverPurchaseId == pId ||
+                doc.id == 'srv_${targetStoreId}_$pId' ||
+                doc.id == 'srv_$pId' ||
+                doc.id == pId.toString())) {
           matchedLocal = doc;
           break;
         }
@@ -2401,7 +2439,11 @@ class ApiService {
         matchedLocalDocIds.add(matchedLocal.id);
         bool needsSave = false;
 
-        if (!matchedLocal.isSynchronized || matchedLocal.status != DocumentStatus.synced) {
+        if (pId != null && matchedLocal.serverPurchaseId != pId) {
+          matchedLocal.serverPurchaseId = pId;
+          needsSave = true;
+        }
+        if (!isServerPending && (!matchedLocal.isSynchronized || matchedLocal.status != DocumentStatus.synced)) {
           matchedLocal.isSynchronized = true;
           matchedLocal.status = DocumentStatus.synced;
           needsSave = true;
@@ -2441,6 +2483,7 @@ class ApiService {
           'total': pTotal,
           'paid': pPaid,
           'date': pDate,
+          'isPending': isServerPending,
         });
       }
     }
@@ -2474,6 +2517,7 @@ class ApiService {
         final double total = entry['total'] as double;
         final double paid = entry['paid'] as double;
         final DateTime date = entry['date'] as DateTime;
+        final bool isPending = entry['isPending'] == true;
 
         final List<InvoiceItem> itemsList = [];
         if (p['items'] is List && (p['items'] as List).isNotEmpty) {
@@ -2554,8 +2598,9 @@ class ApiService {
           paidAmount: paid,
           items: itemsList,
           pagePhotos: photos,
-          status: DocumentStatus.synced,
-          isSynchronized: true,
+          status: isPending ? DocumentStatus.draft : DocumentStatus.synced,
+          isSynchronized: !isPending,
+          serverPurchaseId: pId,
           createdAt: date,
         );
         await storage.saveInvoice(newDoc);
@@ -2606,6 +2651,137 @@ class ApiService {
       ).timeout(const Duration(seconds: 8));
     } catch (e) {
       print('saveSupplierAliasOnServer warning: $e');
+    }
+  }
+
+  // Мгновенная фоновая синхронизация черновика накладной в статус 'pending' (⏳ В ожидании) на сервере gusar.tj
+  Future<int?> syncPendingDraft(InvoiceDocument document) async {
+    if (document.isSynchronized || document.status == DocumentStatus.synced) {
+      return document.serverPurchaseId;
+    }
+    if (authToken == null || authToken!.isEmpty || authToken!.startsWith('session_')) {
+      final relogOk = await _trySilentReLogin();
+      if (!relogOk) return null;
+    }
+
+    final int targetStoreId = jwtLockedStoreId ?? (document.storeId > 0 ? document.storeId : currentStoreId);
+    if (targetStoreId <= 0) return null;
+
+    try {
+      String cleanInvNum = document.invoiceNumber.trim();
+      if (cleanInvNum.isEmpty || cleanInvNum == 'б/н') {
+        cleanInvNum = await fetchNextSequentialInvoiceNumber(storeId: targetStoreId);
+        document.invoiceNumber = cleanInvNum;
+      }
+
+      final int? verifiedSupplierId =
+          (document.supplierId != null && document.supplierId! > 0 && document.supplierId! < 1000000)
+              ? document.supplierId
+              : null;
+
+      final List<Map<String, dynamic>> itemsPayload = buildPendingPurchaseItemsPayload(document.items);
+      final double total = document.totalAmount > 0 ? document.totalAmount : document.calculatedTotal;
+      final double paid = document.paidAmount > 0 ? document.paidAmount : 0.0;
+      final String effectivePaymentSource = paid > 0
+          ? (document.paymentSource.trim().isNotEmpty ? document.paymentSource.trim() : 'cash_drawer')
+          : 'cash_drawer';
+      final cleanIncoming = document.incomingNumber.trim().isNotEmpty ? document.incomingNumber.trim() : 'б/н';
+      final paperDateStr = document.invoiceDate.toIso8601String().substring(0, 10);
+
+      Map<String, dynamic> buildPayload(String invNum) => {
+            'store_id': targetStoreId,
+            'supplier_id': verifiedSupplierId,
+            'invoice_number': invNum,
+            'invoice_no': invNum,
+            'incoming_invoice_number': cleanIncoming,
+            'incoming_number': cleanIncoming,
+            'incoming_date': paperDateStr,
+            'status': 'pending',
+            'date': DateTime.now().toIso8601String(),
+            'total_amount': double.parse(total.toStringAsFixed(2)),
+            'paid_amount': double.parse(paid.toStringAsFixed(2)),
+            'payment_source': effectivePaymentSource,
+            'source': effectivePaymentSource,
+            'idempotencyKey': 'gscan_pending_${targetStoreId}_${document.id}',
+            'items': itemsPayload,
+          };
+
+      if (document.serverPurchaseId != null && document.serverPurchaseId! > 0) {
+        try {
+          final resp = await _dio
+              .put('/api/purchases/${document.serverPurchaseId}', data: buildPayload(cleanInvNum))
+              .timeout(const Duration(seconds: 10));
+          if (resp.statusCode == 200 || resp.statusCode == 201) {
+            return document.serverPurchaseId;
+          }
+        } on DioException catch (dioErr) {
+          final status = dioErr.response?.statusCode;
+          final code = dioErr.response?.data is Map ? dioErr.response?.data['code']?.toString() : null;
+          if (status == 409 && code == 'ALREADY_COMPLETED') {
+            document.isSynchronized = true;
+            document.status = DocumentStatus.synced;
+            await LocalStorageService().saveInvoice(document);
+            return document.serverPurchaseId;
+          }
+          if (status == 404) {
+            document.serverPurchaseId = null;
+          } else {
+            return document.serverPurchaseId;
+          }
+        }
+      }
+
+      if (document.serverPurchaseId == null) {
+        Response? postResp;
+        try {
+          postResp = await _dio
+              .post('/api/purchases', data: buildPayload(cleanInvNum))
+              .timeout(const Duration(seconds: 10));
+        } on DioException catch (dioErr) {
+          final status = dioErr.response?.statusCode;
+          final code = dioErr.response?.data is Map ? dioErr.response?.data['code']?.toString() : null;
+          if (status == 409 && code == 'DUPLICATE_INVOICE') {
+            final freshNum = await fetchNextSequentialInvoiceNumber(storeId: targetStoreId);
+            if (freshNum.isNotEmpty && freshNum != cleanInvNum) {
+              cleanInvNum = freshNum;
+              document.invoiceNumber = freshNum;
+              postResp = await _dio
+                  .post('/api/purchases', data: buildPayload(cleanInvNum))
+                  .timeout(const Duration(seconds: 10));
+            }
+          } else {
+            return null;
+          }
+        }
+
+        if (postResp != null && (postResp.statusCode == 200 || postResp.statusCode == 201) && postResp.data is Map) {
+          final rawId = postResp.data['id'];
+          final int? createdId = rawId is int ? rawId : int.tryParse(rawId?.toString() ?? '');
+          if (createdId != null && createdId > 0) {
+            document.serverPurchaseId = createdId;
+          }
+          final srvNum = postResp.data['invoice_number']?.toString().trim() ?? '';
+          if (srvNum.isNotEmpty) {
+            document.invoiceNumber = srvNum;
+          }
+          await LocalStorageService().saveInvoice(document);
+          return document.serverPurchaseId;
+        }
+      }
+    } catch (e) {
+      print('syncPendingDraft warning: $e');
+    }
+    return document.serverPurchaseId;
+  }
+
+  Future<void> deletePendingDraftOnServer(int serverPurchaseId) async {
+    if (serverPurchaseId <= 0) return;
+    try {
+      await _dio
+          .delete('/api/purchases/$serverPurchaseId', queryParameters: {'pendingOnly': 'true'})
+          .timeout(const Duration(seconds: 8));
+    } catch (e) {
+      print('deletePendingDraftOnServer warning: $e');
     }
   }
 
@@ -2782,6 +2958,7 @@ class ApiService {
         'incoming_date': paperDateStr,
         // Дата поступления в базу магазина — реальное текущее время, чтобы накладная всегда была сверху!
         'date': nowIso,
+        'status': 'completed',
         'total_amount': double.parse(total.toStringAsFixed(2)),
         // Сумма оплаты и остаток долга по накладной
         'paid_amount': isDebt ? 0.0 : double.parse(paid.toStringAsFixed(2)),
@@ -2798,9 +2975,35 @@ class ApiService {
         'items': itemsPayload,
       };
 
-      final response = await _dio.post('/api/purchases', data: purchasePayload);
+      Response response;
+      if (document.serverPurchaseId != null && document.serverPurchaseId! > 0) {
+        try {
+          response = await _dio.put('/api/purchases/${document.serverPurchaseId}', data: purchasePayload);
+        } on DioException catch (putErr) {
+          final st = putErr.response?.statusCode;
+          final code = putErr.response?.data is Map ? putErr.response?.data['code']?.toString() : null;
+          if (st == 409 && code == 'ALREADY_COMPLETED') {
+            return true;
+          }
+          if (st == 404) {
+            document.serverPurchaseId = null;
+            response = await _dio.post('/api/purchases', data: purchasePayload);
+          } else {
+            rethrow;
+          }
+        }
+      } else {
+        response = await _dio.post('/api/purchases', data: purchasePayload);
+      }
 
       if (response.statusCode == 200 || response.statusCode == 201) {
+        if (response.data is Map && response.data['id'] != null) {
+          final rawId = response.data['id'];
+          final parsedId = rawId is int ? rawId : int.tryParse(rawId.toString());
+          if (parsedId != null && parsedId > 0) {
+            document.serverPurchaseId = parsedId;
+          }
+        }
         return true;
       } else {
         lastSubmitError = response.data?['error']?.toString() ?? response.data?['message']?.toString() ?? 'Ошибка сервера ${response.statusCode}';
