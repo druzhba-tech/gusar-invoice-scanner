@@ -2285,6 +2285,8 @@ class ApiService {
         serverPurchases = allMapped
             .where((p) {
               if (p['store_id'] == null) return false;
+              final statusStr = (p['status'] ?? '').toString().trim().toLowerCase();
+              if (statusStr == 'deleted' || statusStr == 'cancelled') return false;
               final pStoreId = int.tryParse(p['store_id'].toString());
               return pStoreId != null && pStoreId == targetStoreId;
             })

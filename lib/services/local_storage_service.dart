@@ -378,8 +378,12 @@ class LocalStorageService {
         }
       }
 
-      // Сортируем: черновики и самые свежие накладные сверху
-      result.sort((a, b) => b.invoiceDate.compareTo(a.invoiceDate));
+      // Сортируем: самые свежие по времени создания сверху (с откатом на дату накладной)
+      result.sort((a, b) {
+        final cmp = b.createdAt.compareTo(a.createdAt);
+        if (cmp != 0) return cmp;
+        return b.invoiceDate.compareTo(a.invoiceDate);
+      });
       return result;
     } catch (e) {
       print('getLocalInvoices db warning: $e');

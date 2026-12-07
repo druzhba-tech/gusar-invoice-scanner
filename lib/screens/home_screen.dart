@@ -738,6 +738,8 @@ class _HomeScreenState extends State<HomeScreen> {
       isSynchronized: false,
     );
 
+    await _storage.saveInvoice(newDoc);
+
     if (mounted) {
       Navigator.push(
         context,
