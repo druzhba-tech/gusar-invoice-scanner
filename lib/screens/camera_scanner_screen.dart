@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:intl/intl.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/invoice_document.dart';
 import '../services/ocr_service.dart';
 import '../services/matching_service.dart';
@@ -28,6 +29,7 @@ class CameraScannerScreen extends StatefulWidget {
 }
 
 class _CameraScannerScreenState extends State<CameraScannerScreen> {
+  static const String _kPendingCapturedPagesKey = 'gscan_pending_captured_pages';
   final List<String> _capturedPages = [];
   final Map<String, int> _pageRotations = {};
   bool _isProcessing = false;
@@ -44,12 +46,77 @@ class _CameraScannerScreenState extends State<CameraScannerScreen> {
     super.initState();
     if (widget.preselectedImages != null && widget.preselectedImages!.isNotEmpty) {
       _capturedPages.addAll(widget.preselectedImages!);
+      _persistCapturedPages();
     }
     _matcher.init();
+    _initAndRestoreCameraState();
+  }
 
-    if (widget.autoLaunchNativeCamera && _capturedPages.isEmpty) {
+  Future<void> _persistCapturedPages() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final existing = _capturedPages.where((p) => p.trim().isNotEmpty && File(p).existsSync()).toList();
+      if (existing.isEmpty) {
+        await prefs.remove(_kPendingCapturedPagesKey);
+      } else {
+        await prefs.setStringList(_kPendingCapturedPagesKey, existing);
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _clearPersistedCapturedPages() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove(_kPendingCapturedPagesKey);
+    } catch (_) {}
+  }
+
+  Future<void> _initAndRestoreCameraState() async {
+    if (widget.preselectedImages == null || widget.preselectedImages!.isEmpty) {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final saved = prefs.getStringList(_kPendingCapturedPagesKey) ?? [];
+        for (final p in saved) {
+          if (p.trim().isNotEmpty && File(p).existsSync() && !_capturedPages.contains(p)) {
+            _capturedPages.add(p);
+          }
+        }
+      } catch (_) {}
+
+      if (Platform.isAndroid) {
+        try {
+          final lost = await _picker.retrieveLostData();
+          if (!lost.isEmpty) {
+            final recovered = <String>[];
+            if (lost.files != null) {
+              for (final f in lost.files!) {
+                if (f.path.isNotEmpty && File(f.path).existsSync()) {
+                  recovered.add(f.path);
+                }
+              }
+            } else if (lost.file != null && lost.file!.path.isNotEmpty && File(lost.file!.path).existsSync()) {
+              recovered.add(lost.file!.path);
+            }
+            for (final p in recovered) {
+              if (!_capturedPages.contains(p)) {
+                _capturedPages.add(p);
+              }
+            }
+          }
+        } catch (_) {}
+      }
+
+      if (_capturedPages.isNotEmpty) {
+        await _persistCapturedPages();
+        if (mounted) setState(() {});
+      }
+    }
+
+    if (widget.autoLaunchNativeCamera && _capturedPages.isEmpty && mounted) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        _takePhotoWithNativeCamera();
+        if (mounted && _capturedPages.isEmpty) {
+          _takePhotoWithNativeCamera();
+        }
       });
     }
   }
@@ -68,6 +135,7 @@ class _CameraScannerScreenState extends State<CameraScannerScreen> {
         setState(() {
           _capturedPages.add(photo.path);
         });
+        await _persistCapturedPages();
       }
     } catch (e) {
       if (mounted) {
@@ -88,6 +156,7 @@ class _CameraScannerScreenState extends State<CameraScannerScreen> {
         setState(() {
           _capturedPages.addAll(images.map((e) => e.path));
         });
+        await _persistCapturedPages();
       }
     } catch (e) {
       if (mounted) {
@@ -110,6 +179,7 @@ class _CameraScannerScreenState extends State<CameraScannerScreen> {
         setState(() {
           _capturedPages.addAll(validPaths);
         });
+        await _persistCapturedPages();
       }
     } catch (e) {
       if (mounted) {
@@ -233,6 +303,7 @@ class _CameraScannerScreenState extends State<CameraScannerScreen> {
         doc.storeId = _api.currentStoreId;
       }
       await _storage.saveInvoice(doc);
+      await _clearPersistedCapturedPages();
 
       setState(() => _isProcessing = false);
 
@@ -267,7 +338,10 @@ class _CameraScannerScreenState extends State<CameraScannerScreen> {
         actions: [
           if (_capturedPages.isNotEmpty)
             TextButton.icon(
-              onPressed: () => setState(() => _capturedPages.clear()),
+              onPressed: () {
+                setState(() => _capturedPages.clear());
+                _clearPersistedCapturedPages();
+              },
               icon: const Icon(Icons.clear_all_rounded, color: Colors.white54, size: 18),
               label: const Text('Очистить', style: TextStyle(color: Colors.white54, fontSize: 13)),
             ),
@@ -584,6 +658,7 @@ class _CameraScannerScreenState extends State<CameraScannerScreen> {
                           _pageRotations.remove(_capturedPages[index]);
                           _capturedPages.removeAt(index);
                         });
+                        _persistCapturedPages();
                       },
                     ),
                   ],
@@ -868,6 +943,7 @@ class _CameraScannerScreenState extends State<CameraScannerScreen> {
                               _pageRotations.remove(currentPath);
                               _pageRotations[cropped.path] = 0;
                             });
+                            await _persistCapturedPages();
                           }
                           Navigator.pop(modalCtx);
                           TopNotification.showSuccess(context, 'Лист #${index + 1} успешно сохранен!');

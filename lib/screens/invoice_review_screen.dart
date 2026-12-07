@@ -30,7 +30,7 @@ class InvoiceReviewScreen extends StatefulWidget {
   State<InvoiceReviewScreen> createState() => _InvoiceReviewScreenState();
 }
 
-class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> {
+class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsBindingObserver {
   late InvoiceDocument _doc;
   final ApiService _api = ApiService();
   final MatchingService _matcher = MatchingService();
@@ -45,6 +45,7 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _doc = widget.document;
     if (_doc.storeId <= 0 && _api.currentStoreId > 0) {
       _doc.storeId = _api.currentStoreId;
@@ -72,9 +73,24 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      _pendingSyncTimer?.cancel();
+      _storage.saveInvoice(_doc);
+      if (!_doc.isSynchronized && !_isSubmitting && _doc.status != DocumentStatus.synced) {
+        _api.syncPendingDraft(_doc);
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _pendingSyncTimer?.cancel();
     if (!_doc.isSynchronized && !_isSubmitting && _doc.status != DocumentStatus.synced) {
+      _storage.saveInvoice(_doc);
       _api.syncPendingDraft(_doc);
     }
     super.dispose();

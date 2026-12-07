@@ -1522,6 +1522,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _confirmClearAllInvoices() async {
+    final syncedCount = _recentInvoices.where((d) => d.isSynchronized).length;
     final result = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -1531,11 +1532,11 @@ class _HomeScreenState extends State<HomeScreen> {
           children: [
             Icon(Icons.warning_amber_rounded, color: Colors.orangeAccent, size: 24),
             SizedBox(width: 8),
-            Text('Очистить весь журнал?', style: TextStyle(color: Colors.white, fontSize: 16)),
+            Text('Очистить проведённые?', style: TextStyle(color: Colors.white, fontSize: 16)),
           ],
         ),
         content: Text(
-          'Удалить все ${_recentInvoices.length} накладных из журнала терминала? Это действие нельзя отменить.',
+          'Очистить только проведённые накладные ($syncedCount док.) из журнала?\n\nЧерновики и неотправленные накладные останутся в безопасности.',
           style: const TextStyle(color: Colors.white70, fontSize: 13),
         ),
         actions: [
@@ -1546,7 +1547,7 @@ class _HomeScreenState extends State<HomeScreen> {
           ElevatedButton(
             style: ElevatedButton.styleFrom(backgroundColor: Colors.redAccent),
             onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Очистить всё', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+            child: const Text('Очистить', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
           ),
         ],
       ),
@@ -1554,10 +1555,10 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (result == true) {
       final activeStoreId = _api.currentStoreId > 0 ? _api.currentStoreId : null;
-      await _storage.clearAllInvoices(storeId: activeStoreId);
+      await _storage.clearAllInvoices(storeId: activeStoreId, keepUnsynced: true);
       await _loadData();
       if (mounted) {
-        TopNotification.showSuccess(context, 'Журнал накладных магазина очищен');
+        TopNotification.showSuccess(context, 'Проведённые накладные очищены, черновики сохранены');
       }
     }
   }
@@ -1658,7 +1659,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
     return Dismissible(
       key: Key(doc.id),
-      direction: DismissDirection.endToStart,
+      direction: doc.isSynchronized ? DismissDirection.endToStart : DismissDirection.none,
       confirmDismiss: (_) => _confirmDeleteInvoice(doc),
       background: Container(
         margin: const EdgeInsets.only(bottom: 10),

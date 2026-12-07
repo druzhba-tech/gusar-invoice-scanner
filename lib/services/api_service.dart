@@ -2488,7 +2488,7 @@ class ApiService {
       }
     }
 
-    // 4. Авто-отправка локальных накладных магазина, ожидающих отправки в офлайн-очереди (approved или полностью привязанных)
+    // 4. Авто-отправка и фоновый бэкап локальных накладных магазина при восстановлении сети
     for (final doc in allLocalDocs.where((d) => d.storeId == targetStoreId && !d.isSynchronized && !matchedLocalDocIds.contains(d.id))) {
       if (doc.status == DocumentStatus.approved && doc.unmatchedCount == 0 && doc.items.isNotEmpty) {
         try {
@@ -2498,6 +2498,10 @@ class ApiService {
             doc.status = DocumentStatus.synced;
             await storage.saveInvoice(doc);
           }
+        } catch (_) {}
+      } else if (doc.status != DocumentStatus.synced) {
+        try {
+          await syncPendingDraft(doc);
         } catch (_) {}
       }
     }

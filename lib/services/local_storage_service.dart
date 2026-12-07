@@ -355,11 +355,7 @@ class LocalStorageService {
           final rawSrvId = r['server_purchase_id'];
           final int? parsedSrvId = rawSrvId is int ? rawSrvId : int.tryParse(rawSrvId?.toString() ?? '');
 
-          // Изоляция офлайн-черновиков между разными аккаунтами на одном устройстве
-          if (cleanAcc.isNotEmpty && !isSyncedRow && rowUser.isNotEmpty && rowUser != cleanAcc) {
-            continue;
-          }
-
+          // Строгая изоляция по store_id; черновики одного магазина видны сотрудникам этого магазина при смене аккаунта
           result.add(InvoiceDocument(
             id: docId,
             storeId: parsedStoreId,
@@ -436,9 +432,17 @@ class LocalStorageService {
     await db.delete('invoices', where: 'id = ?', whereArgs: [id]);
   }
 
-  // 6. Очистка локальных накладных (с возможностью очистки только текущего магазина)
-  Future<void> clearAllInvoices({int? storeId}) async {
+  // 6. Очистка локальных накладных (по умолчанию сохраняет черновики и неотправленные накладные!)
+  Future<void> clearAllInvoices({int? storeId, bool keepUnsynced = true}) async {
     final db = await database;
+    if (keepUnsynced) {
+      if (storeId != null && storeId > 0) {
+        await db.delete('invoices', where: 'store_id = ? AND is_synchronized = 1', whereArgs: [storeId]);
+      } else {
+        await db.delete('invoices', where: 'is_synchronized = 1');
+      }
+      return;
+    }
     if (storeId != null && storeId > 0) {
       await db.delete('invoices', where: 'store_id = ?', whereArgs: [storeId]);
     } else {
