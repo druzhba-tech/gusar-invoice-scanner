@@ -83,7 +83,7 @@ class _AddProductScreenState extends State<AddProductScreen> {
       _generateNextPlu();
     } else if (_selectedType == ProductType.internal) {
       if (_barcodeCtrl.text.isEmpty) {
-        _barcodeCtrl.text = _calculateNextInternalCode();
+        _generateInternalCode();
       }
     }
     _loadStoreData();
@@ -149,24 +149,46 @@ class _AddProductScreenState extends State<AddProductScreen> {
   // Автоматический расчёт следующего 6-значного внутреннего кода в последовательности
   String _calculateNextInternalCode() {
     int maxCode = 100000;
+    final currentStoreId = _api.currentStoreId;
     for (var p in _api.cachedProducts) {
-      final code = p.barcode ?? '';
-      if (RegExp(r'^\d{6}$').hasMatch(code)) {
-        final val = int.tryParse(code);
-        if (val != null && val >= 100000 && val < 999999) {
-          if (val > maxCode) maxCode = val;
+      if (currentStoreId > 0 && p.storeId > 0 && p.storeId != currentStoreId) {
+        continue;
+      }
+      final candidates = <String>[
+        if (p.barcode != null && p.barcode!.trim().isNotEmpty)
+          ...p.barcode!.split(RegExp(r'[\s,;|]+')),
+        if (p.article != null && p.article!.trim().isNotEmpty) p.article!.trim(),
+      ];
+      for (final rawTok in candidates) {
+        final code = rawTok.trim();
+        if (RegExp(r'^[1-8]\d{5}$').hasMatch(code)) {
+          final val = int.tryParse(code);
+          if (val != null && val >= 100000 && val < 999999 && val > maxCode) {
+            maxCode = val;
+          }
         }
       }
     }
     return (maxCode + 1).toString().padLeft(6, '0');
   }
 
-  // Генерация следующего 6-значного внутреннего кода
+  // Генерация следующего 6-значного внутреннего кода (синхронизировано с сервером gusar.tj)
   void _generateInternalCode() {
-    final next = _calculateNextInternalCode();
-    setState(() {
-      _barcodeCtrl.text = next;
-    });
+    final fallbackCode = _calculateNextInternalCode();
+    _barcodeCtrl.text = fallbackCode;
+
+    _api.getNextInternalCode().then((serverNextCode) {
+      if (!mounted) return;
+      if (_selectedType == ProductType.internal) {
+        final curVal = int.tryParse(_barcodeCtrl.text.trim()) ?? 0;
+        final srvVal = int.tryParse(serverNextCode) ?? 0;
+        if (srvVal > curVal || _barcodeCtrl.text.trim().isEmpty) {
+          setState(() {
+            _barcodeCtrl.text = serverNextCode;
+          });
+        }
+      }
+    }).catchError((_) {});
   }
 
   // Генерация EAN-13 штрихкода

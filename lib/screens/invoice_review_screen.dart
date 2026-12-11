@@ -1333,6 +1333,172 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
     );
   }
 
+  // 6б. Сканирование штрихкода: поиск на сервере -> добавить или создать новый товар
+  Future<void> _scanAndAddPosition() async {
+    final scanned = await BarcodeScannerDialog.scan(context);
+    if (scanned == null || scanned.trim().isEmpty || !mounted) return;
+    final cleanCode = scanned.trim();
+
+    setState(() => _isSubmitting = true);
+    Product? found;
+    try {
+      found = await _api.findProductByBarcode(cleanCode);
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() => _isSubmitting = false);
+
+    if (found != null) {
+      await _promptAndAddScannedProduct(found, cleanCode);
+      return;
+    }
+
+    // Товар не найден на сервере — открываем меню создания нового товара
+    TopNotification.showWarning(
+      context,
+      'Товар со штрихкодом "$cleanCode" не найден на сервере. Создайте новый товар.',
+    );
+    final created = await Navigator.push<Product?>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => AddProductScreen(
+          initialBarcode: cleanCode,
+          initialType: RegExp(r'^\d{6}$').hasMatch(cleanCode)
+              ? ProductType.internal
+              : ProductType.barcode,
+        ),
+      ),
+    );
+    if (created != null && mounted) {
+      await _promptAndAddScannedProduct(created, created.barcode ?? cleanCode);
+    }
+  }
+
+  Future<void> _promptAndAddScannedProduct(Product product, String scannedCode) async {
+    final qtyCtrl = TextEditingController(text: '1');
+    final buyPriceCtrl = TextEditingController(
+      text: product.costPrice > 0 ? product.costPrice.toStringAsFixed(2) : '',
+    );
+    final retailPriceCtrl = TextEditingController(
+      text: product.price > 0 ? product.price.toStringAsFixed(2) : '',
+    );
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dlgCtx) => AlertDialog(
+        backgroundColor: const Color(0xFF1E293B),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: Row(
+          children: [
+            const Icon(Icons.check_circle, color: Color(0xFF10B981), size: 22),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                product.name,
+                style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Штрихкод: ${product.barcode ?? scannedCode} • Остаток: ${product.stockQuantity} ${product.unit}',
+              style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: qtyCtrl,
+                    autofocus: true,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                    decoration: InputDecoration(
+                      labelText: 'Количество (${product.unit})',
+                      labelStyle: const TextStyle(color: Colors.white60, fontSize: 12),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: TextField(
+                    controller: buyPriceCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    style: const TextStyle(color: Color(0xFF10B981), fontWeight: FontWeight.bold),
+                    decoration: const InputDecoration(
+                      labelText: 'Цена закупки',
+                      labelStyle: TextStyle(color: Colors.white60, fontSize: 12),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: retailPriceCtrl,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              style: const TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.bold),
+              decoration: const InputDecoration(
+                labelText: 'Цена продажи (TJS)',
+                labelStyle: TextStyle(color: Colors.white60, fontSize: 12),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dlgCtx, false),
+            child: const Text('Отмена', style: TextStyle(color: Colors.white54)),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF10B981)),
+            icon: const Icon(Icons.add, color: Colors.white, size: 18),
+            label: const Text('Добавить', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+            onPressed: () => Navigator.pop(dlgCtx, true),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    final qty = double.tryParse(qtyCtrl.text.replaceAll(',', '.')) ?? 1.0;
+    final buyPrice = double.tryParse(buyPriceCtrl.text.replaceAll(',', '.')) ?? product.costPrice;
+    final sellPrice = double.tryParse(retailPriceCtrl.text.replaceAll(',', '.')) ?? product.price;
+    if (qty <= 0) return;
+
+    final newItem = InvoiceItem(
+      id: 'scan_${DateTime.now().millisecondsSinceEpoch}',
+      rawName: product.name,
+      barcode: product.barcode ?? scannedCode,
+      quantity: qty,
+      unit: product.unit,
+      buyPrice: buyPrice,
+      totalPrice: double.parse((qty * buyPrice).toStringAsFixed(2)),
+      matchedProductId: product.id,
+      matchedProductName: product.name,
+      matchedBarcode: product.barcode ?? scannedCode,
+      currentRetailPrice: sellPrice > 0 ? sellPrice : product.price,
+      lastBuyPrice: product.costPrice,
+      matchConfidence: 1.0,
+      status: ItemStatus.verified,
+    );
+
+    setState(() {
+      _doc.items.add(newItem);
+      _doc.totalAmount = _doc.items.fold(0.0, (s, i) => s + i.totalPrice);
+    });
+    await _saveAndRefresh();
+    if (mounted) {
+      TopNotification.showSuccess(context, 'Добавлено: "${product.name}" ($qty ${product.unit})');
+    }
+  }
+
   // 6. Добавление позиции вручную
   void _addNewItem() {
     final nameCtrl = TextEditingController();
@@ -2346,15 +2512,39 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
                     children: [
                       Text('Позиции накладной (${_doc.items.length}):',
                           style: const TextStyle(color: Colors.white70, fontSize: 13, fontWeight: FontWeight.bold)),
-                      InkWell(
-                        onTap: _addNewItem,
-                        child: const Row(
-                          children: [
-                            Icon(Icons.add_circle_outline, color: Color(0xFF38BDF8), size: 16),
-                            SizedBox(width: 4),
-                            Text('Добавить', style: TextStyle(color: Color(0xFF38BDF8), fontSize: 12, fontWeight: FontWeight.bold)),
-                          ],
-                        ),
+                      Row(
+                        children: [
+                          InkWell(
+                            onTap: _scanAndAddPosition,
+                            borderRadius: BorderRadius.circular(8),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                              decoration: BoxDecoration(
+                                color: const Color(0xFF10B981).withOpacity(0.16),
+                                borderRadius: BorderRadius.circular(8),
+                                border: Border.all(color: const Color(0xFF10B981).withOpacity(0.55)),
+                              ),
+                              child: const Row(
+                                children: [
+                                  Icon(Icons.qr_code_scanner_rounded, color: Color(0xFF34D399), size: 15),
+                                  SizedBox(width: 4),
+                                  Text('Сканер', style: TextStyle(color: Color(0xFF34D399), fontSize: 12, fontWeight: FontWeight.bold)),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          InkWell(
+                            onTap: _addNewItem,
+                            child: const Row(
+                              children: [
+                                Icon(Icons.add_circle_outline, color: Color(0xFF38BDF8), size: 16),
+                                SizedBox(width: 4),
+                                Text('Добавить', style: TextStyle(color: Color(0xFF38BDF8), fontSize: 12, fontWeight: FontWeight.bold)),
+                              ],
+                            ),
+                          ),
+                        ],
                       ),
                     ],
                   ),
@@ -2370,11 +2560,26 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
                               const Icon(Icons.receipt_long_outlined, color: Colors.white38, size: 60),
                               const SizedBox(height: 12),
                               const Text('В накладной пока нет позиций', style: TextStyle(color: Colors.white54)),
-                              const SizedBox(height: 12),
+                              const SizedBox(height: 16),
                               ElevatedButton.icon(
-                                style: ElevatedButton.styleFrom(backgroundColor: const Color(0xFF38BDF8)),
-                                icon: const Icon(Icons.add, color: Colors.black),
-                                label: const Text('Добавить первую позицию', style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
+                                style: ElevatedButton.styleFrom(
+                                  backgroundColor: const Color(0xFF10B981),
+                                  padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                                ),
+                                icon: const Icon(Icons.qr_code_scanner_rounded, color: Colors.white),
+                                label: const Text('Сканировать штрихкод', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+                                onPressed: _scanAndAddPosition,
+                              ),
+                              const SizedBox(height: 10),
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  side: const BorderSide(color: Color(0xFF38BDF8)),
+                                  padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 10),
+                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                                ),
+                                icon: const Icon(Icons.add, color: Color(0xFF38BDF8)),
+                                label: const Text('Добавить вручную', style: TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.bold)),
                                 onPressed: _addNewItem,
                               ),
                             ],

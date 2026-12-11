@@ -999,6 +999,56 @@ class ApiService {
     return _cachedProducts;
   }
 
+  // Расчёт следующего 6-значного внутреннего кода (синхронизировано с сервером gusar.tj)
+  Future<String> getNextInternalCode({int? storeId}) async {
+    final targetStoreId = storeId ?? currentStoreId;
+    int localMax = 100000;
+
+    if (_cachedProducts.isEmpty) {
+      await getProducts();
+    }
+
+    for (final p in _cachedProducts) {
+      if (targetStoreId > 0 && p.storeId > 0 && p.storeId != targetStoreId) {
+        continue;
+      }
+      final candidates = <String>[
+        if (p.barcode != null && p.barcode!.trim().isNotEmpty)
+          ...p.barcode!.split(RegExp(r'[\s,;|]+')),
+        if (p.article != null && p.article!.trim().isNotEmpty) p.article!.trim(),
+      ];
+      for (final rawTok in candidates) {
+        final tok = rawTok.trim();
+        if (RegExp(r'^[1-8]\d{5}$').hasMatch(tok)) {
+          final val = int.tryParse(tok);
+          if (val != null && val >= 100000 && val < 999999 && val > localMax) {
+            localMax = val;
+          }
+        }
+      }
+    }
+
+    int serverMax = 100000;
+    if (targetStoreId > 0) {
+      try {
+        final resp = await _dio
+            .get('/api/products/next-internal-code', queryParameters: {'store_id': targetStoreId})
+            .timeout(const Duration(seconds: 4));
+        if (resp.statusCode == 200 && resp.data is Map) {
+          final rawMax = int.tryParse((resp.data as Map)['maxCode']?.toString() ?? '');
+          if (rawMax != null && rawMax >= 100000 && rawMax < 999999) {
+            serverMax = rawMax;
+          }
+        }
+      } catch (_) {
+        // Fallback к локальному расчёту
+      }
+    }
+
+    final bestMax = serverMax > localMax ? serverMax : localMax;
+    return (bestMax + 1).toString().padLeft(6, '0');
+  }
+
   // Расчёт следующего номера PLU для весов (синхронизировано с сервером gusar.tj)
   Future<int> getNextScalePlu({int? storeId}) async {
     final targetStoreId = storeId ?? currentStoreId;
@@ -1086,17 +1136,32 @@ class ApiService {
   }
 
   // Поиск товара в базе gusar.tj по штрихкоду
+  bool _matchesExactToken(Product p, String cleanLower) {
+    if (p.barcode != null && p.barcode!.trim().isNotEmpty) {
+      final tokens = p.barcode!
+          .split(RegExp(r'[\s,;|]+'))
+          .map((t) => t.trim().toLowerCase())
+          .where((t) => t.isNotEmpty);
+      if (tokens.contains(cleanLower)) return true;
+    }
+    if (p.article != null && p.article!.trim().toLowerCase() == cleanLower) {
+      return true;
+    }
+    return false;
+  }
+
   Future<Product?> findProductByBarcode(String barcode) async {
     final clean = barcode.trim();
     if (clean.isEmpty) return null;
+    final cleanLower = clean.toLowerCase();
 
-    // 1. Поиск в локальном каталоге
+    // 1. Поиск в локальном каталоге (с разбором мульти-штрихкодов через запятую)
     if (_cachedProducts.isEmpty) {
       await getProducts();
     }
 
     for (var p in _cachedProducts) {
-      if (p.barcode != null && p.barcode!.trim() == clean) {
+      if (_matchesExactToken(p, cleanLower)) {
         return p;
       }
     }
@@ -1123,10 +1188,17 @@ class ApiService {
           return prod;
         }
 
-        if (items.isNotEmpty) {
-          final prod = Product.fromJson(items.first as Map<String, dynamic>);
-          _addOrUpdateCachedProduct(prod);
-          return prod;
+        final parsed = items
+            .whereType<Map>()
+            .map((m) => Product.fromJson(Map<String, dynamic>.from(m)))
+            .toList();
+        if (parsed.isNotEmpty) {
+          final exact = parsed.firstWhere(
+            (p) => _matchesExactToken(p, cleanLower),
+            orElse: () => parsed.first,
+          );
+          _addOrUpdateCachedProduct(exact);
+          return exact;
         }
       }
     } catch (_) {}
