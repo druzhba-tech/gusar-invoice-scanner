@@ -37,6 +37,7 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
   final LocalStorageService _storage = LocalStorageService();
 
   bool _isSubmitting = false;
+  bool _isRefreshingServer = false;
   bool _isDuplicate = false;
   Timer? _pendingSyncTimer;
   bool _isPendingSyncInFlight = false;
@@ -63,6 +64,8 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
       }).catchError((_) {
         _schedulePendingSync(immediate: true);
       });
+    } else if (_doc.serverPurchaseId != null && _doc.serverPurchaseId! > 0 && !_doc.hasUnsavedChanges) {
+      _refreshFromServer(silent: true);
     } else {
       _schedulePendingSync(immediate: true);
     }
@@ -70,6 +73,58 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
     _api.getSuppliers(forceRefresh: true).then((_) {
       if (mounted) setState(() {});
     }).catchError((_) {});
+  }
+
+  Future<void> _refreshFromServer({bool silent = false}) async {
+    final srvId = _doc.serverPurchaseId;
+    if (srvId == null || srvId <= 0 || _isRefreshingServer) return;
+    if (!silent && mounted) {
+      setState(() => _isRefreshingServer = true);
+    } else {
+      _isRefreshingServer = true;
+    }
+    try {
+      final freshDoc = await _api.fetchPurchaseById(srvId, existingLocal: _doc);
+      if (!mounted) return;
+      if (freshDoc != null) {
+        setState(() {
+          _doc = freshDoc;
+        });
+        if (!silent) {
+          TopNotification.showSuccess(context, 'Данные накладной обновлены с сервера gusar.tj');
+        }
+      } else if (!silent) {
+        TopNotification.showWarning(context, 'Не удалось получить обновление с сервера');
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isRefreshingServer = false);
+      } else {
+        _isRefreshingServer = false;
+      }
+    }
+  }
+
+  void _recalculateDocumentTotals({bool markDirtyIfSynced = true}) {
+    for (final item in _doc.items) {
+      final gross = item.grossTotal;
+      if (item.discount > gross) {
+        item.discount = gross;
+      } else if (item.discount < 0) {
+        item.discount = 0.0;
+      }
+      item.totalPrice = item.netTotal;
+    }
+    final itemsDisc = _doc.itemsDiscountSum;
+    if (itemsDisc > 0.005) {
+      _doc.discountAmount = itemsDisc;
+    } else if (_doc.discountAmount > _doc.grossSubtotal) {
+      _doc.discountAmount = _doc.grossSubtotal;
+    }
+    _doc.totalAmount = _doc.calculatedTotal;
+    if (markDirtyIfSynced && _doc.isSynchronized) {
+      _doc.hasUnsavedChanges = true;
+    }
   }
 
   @override
@@ -998,7 +1053,7 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
                     item.quantity = newQty;
                     item.unit = unitCtrl.text.trim().isNotEmpty ? unitCtrl.text.trim() : item.unit;
                     item.buyPrice = newPrice;
-                    item.totalPrice = newQty * newPrice;
+                    item.totalPrice = item.netTotal;
 
                     // Сохраняем состояние фасовки
                     item.isPieceBreakdown = isPiece;
@@ -1022,8 +1077,8 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
                       }
                     }
 
-                    // 1. Пересчет точного итога накладной
-                    _doc.totalAmount = _doc.items.fold(0.0, (sum, i) => sum + i.totalPrice);
+                    // 1. Пересчет точного итога накладной с учётом скидки
+                    _recalculateDocumentTotals();
 
                     // 2. Обучение памяти OCR исправлений
                     if (originalRawName != newName) {
@@ -1322,7 +1377,7 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
               Navigator.pop(ctx);
               setState(() {
                 _doc.items.removeAt(index);
-                _doc.totalAmount = _doc.items.fold(0.0, (s, i) => s + i.totalPrice);
+                _recalculateDocumentTotals();
               });
               _saveAndRefresh();
             },
@@ -1491,7 +1546,7 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
 
     setState(() {
       _doc.items.add(newItem);
-      _doc.totalAmount = _doc.items.fold(0.0, (s, i) => s + i.totalPrice);
+      _recalculateDocumentTotals();
     });
     await _saveAndRefresh();
     if (mounted) {
@@ -1542,7 +1597,7 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
                 );
                 setState(() {
                   _doc.items.add(newItem);
-                  _doc.totalAmount = _doc.items.fold(0.0, (s, i) => s + i.totalPrice);
+                  _recalculateDocumentTotals();
                 });
                 Navigator.pop(dlgCtx);
                 _saveAndRefresh();
@@ -1998,6 +2053,154 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
     );
   }
 
+  Future<void> _openSupplierDiscountModal() async {
+    if (_doc.items.isEmpty) {
+      TopNotification.showWarning(context, 'Добавьте товары в накладную для применения скидки.');
+      return;
+    }
+
+    final result = await showModalBottomSheet<Map<String, dynamic>>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _SupplierDiscountSheet(
+        grossSubtotal: _doc.grossSubtotal,
+        initialDiscountAmount: _doc.effectiveDiscountAmount,
+      ),
+    );
+    if (result == null || !mounted) return;
+
+    final String mode = (result['mode'] as String?) ?? 'amount';
+    final double rawValue = (result['value'] as num?)?.toDouble() ?? 0.0;
+    await _applySupplierDiscount(mode, rawValue);
+  }
+
+  Future<void> _applySupplierDiscount(String mode, double rawValue) async {
+    final double grossSubtotal = _doc.grossSubtotal;
+    final double cleanVal = rawValue > 0 ? rawValue : 0.0;
+    double targetDiscount = 0.0;
+    if (mode == 'percent') {
+      final double clampedPct = cleanVal.clamp(0.0, 100.0);
+      targetDiscount = double.parse(((grossSubtotal * clampedPct) / 100.0).toStringAsFixed(2));
+    } else {
+      targetDiscount = double.parse((grossSubtotal > 0 ? cleanVal.clamp(0.0, grossSubtotal) : 0.0).toStringAsFixed(2));
+    }
+
+    if (targetDiscount <= 0 || grossSubtotal <= 0) {
+      setState(() {
+        for (final item in _doc.items) {
+          item.discount = 0.0;
+          item.totalPrice = item.grossTotal;
+        }
+        _doc.discountAmount = 0.0;
+        _doc.totalAmount = double.parse(grossSubtotal.toStringAsFixed(2));
+        if (_doc.isSynchronized) {
+          _doc.hasUnsavedChanges = true;
+        }
+      });
+      await _saveAndRefresh();
+      if (_doc.isSynchronized && _doc.serverPurchaseId != null) {
+        await _pushSyncedUpdatesToServer(quietIfOffline: true);
+      } else if (mounted) {
+        TopNotification.showInfo(context, 'Скидка по накладной сброшена.');
+      }
+      return;
+    }
+
+    final double ratio = targetDiscount / grossSubtotal;
+    double allocatedSum = 0.0;
+    int lastPositiveIdx = -1;
+    for (int i = 0; i < _doc.items.length; i++) {
+      if (_doc.items[i].grossTotal > 0) {
+        lastPositiveIdx = i;
+      }
+    }
+
+    setState(() {
+      for (int i = 0; i < _doc.items.length; i++) {
+        final item = _doc.items[i];
+        final double rowGross = item.grossTotal;
+        if (rowGross <= 0) {
+          item.discount = 0.0;
+          item.totalPrice = 0.0;
+          continue;
+        }
+        double rowDisc;
+        if (i == lastPositiveIdx) {
+          final double rem = targetDiscount - allocatedSum;
+          rowDisc = double.parse((rem > 0 ? rem : 0.0).clamp(0.0, rowGross).toStringAsFixed(2));
+        } else {
+          rowDisc = double.parse((rowGross * ratio).clamp(0.0, rowGross).toStringAsFixed(2));
+          allocatedSum = double.parse((allocatedSum + rowDisc).toStringAsFixed(2));
+        }
+        item.discount = rowDisc;
+        item.totalPrice = double.parse((rowGross - rowDisc).toStringAsFixed(2));
+      }
+
+      final double finalDiscountSum = _doc.itemsDiscountSum;
+      _doc.discountAmount = finalDiscountSum;
+      _doc.totalAmount = double.parse((grossSubtotal - finalDiscountSum).clamp(0.0, grossSubtotal).toStringAsFixed(2));
+      if (_doc.isSynchronized) {
+        _doc.hasUnsavedChanges = true;
+      }
+    });
+
+    await _saveAndRefresh();
+
+    if (_doc.isSynchronized && _doc.serverPurchaseId != null) {
+      await _pushSyncedUpdatesToServer(quietIfOffline: true);
+    } else if (mounted) {
+      TopNotification.showSuccess(
+        context,
+        'Скидка ${_doc.discountAmount.toStringAsFixed(2)} TJS применена (${_doc.totalAmount.toStringAsFixed(2)} TJS к оплате).',
+      );
+    }
+  }
+
+  Future<void> _pushSyncedUpdatesToServer({bool quietIfOffline = false}) async {
+    if (_isSubmitting) return;
+    if (_doc.unmatchedCount > 0) {
+      if (mounted) {
+        TopNotification.showWarning(
+          context,
+          'Остались непривязанные товары (${_doc.unmatchedCount}). Привяжите их перед отправкой на сервер.',
+        );
+      }
+      return;
+    }
+
+    setState(() => _isSubmitting = true);
+    await _storage.saveInvoice(_doc);
+    final success = await _api.submitPurchase(_doc);
+    if (!mounted) return;
+    setState(() => _isSubmitting = false);
+
+    if (success) {
+      setState(() {
+        _doc.isSynchronized = true;
+        _doc.hasUnsavedChanges = false;
+        _doc.status = DocumentStatus.synced;
+      });
+      await _storage.saveInvoice(_doc);
+      if (mounted) {
+        TopNotification.showSuccess(
+          context,
+          'Изменения и скидка (${_doc.effectiveDiscountAmount.toStringAsFixed(2)} TJS) сохранены на сервере gusar.tj!',
+        );
+      }
+    } else if (!quietIfOffline && mounted) {
+      TopNotification.showError(
+        context,
+        _api.lastSubmitError ?? 'Не удалось обновить накладную на сервере. Изменения сохранены локально.',
+      );
+    } else if (mounted) {
+      TopNotification.showWarning(
+        context,
+        'Скидка сохранена локально и отправится на сервер, как только появится связь.',
+      );
+    }
+  }
+
   void _submitToInventory() async {
     _doc.storeId = _api.currentStoreId;
 
@@ -2268,6 +2471,18 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
           overflow: TextOverflow.ellipsis,
         ),
         actions: [
+          if (_doc.serverPurchaseId != null && _doc.serverPurchaseId! > 0)
+            IconButton(
+              icon: _isRefreshingServer
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: Color(0xFF38BDF8)),
+                    )
+                  : const Icon(Icons.cloud_sync_rounded, color: Color(0xFF38BDF8)),
+              tooltip: 'Обновить изменения с сервера',
+              onPressed: _isRefreshingServer ? null : () => _refreshFromServer(silent: false),
+            ),
           if (_doc.pagePhotos.isNotEmpty) ...[
             IconButton(
               icon: const Icon(Icons.refresh_rounded, color: Color(0xFF10B981)),
@@ -2464,38 +2679,74 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
                           Column(
                             crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
+                              if (_doc.effectiveDiscountAmount > 0)
+                                Text(
+                                  '${_doc.grossSubtotal.toStringAsFixed(2)} TJS',
+                                  style: const TextStyle(
+                                    color: Colors.white38,
+                                    fontSize: 12,
+                                    decoration: TextDecoration.lineThrough,
+                                  ),
+                                ),
                               Text('${_doc.totalAmount.toStringAsFixed(2)} TJS',
                                   style: const TextStyle(color: Color(0xFF10B981), fontSize: 18, fontWeight: FontWeight.bold)),
+                              if (_doc.effectiveDiscountAmount > 0)
+                                Text(
+                                  'Скидка: -${_doc.effectiveDiscountAmount.toStringAsFixed(2)} TJS',
+                                  style: const TextStyle(color: Colors.amberAccent, fontSize: 11, fontWeight: FontWeight.w700),
+                                ),
                               if (!_doc.isTotalConsistent)
                                 const Text('⚠️ Сумма строк расходится', style: TextStyle(color: Colors.amber, fontSize: 10)),
+                              const SizedBox(height: 6),
+                              InkWell(
+                                onTap: _openSupplierDiscountModal,
+                                borderRadius: BorderRadius.circular(8),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF0284C7).withOpacity(0.18),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(color: const Color(0xFF38BDF8).withOpacity(0.55)),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.discount_outlined, color: Color(0xFF38BDF8), size: 14),
+                                      const SizedBox(width: 4),
+                                      Text(
+                                        _doc.effectiveDiscountAmount > 0 ? 'Скидка (-${_doc.effectiveDiscountAmount.toStringAsFixed(0)} с)' : 'Скидка / Тахфиф',
+                                        style: const TextStyle(color: Color(0xFF38BDF8), fontSize: 11, fontWeight: FontWeight.bold),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
                             ],
                           ),
                         ],
                       ),
                       const SizedBox(height: 12),
-                      Row(
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
                         children: [
-                          if (_doc.isSynchronized) ...[
+                          if (_doc.isSynchronized && _doc.hasUnsavedChanges)
+                            _chip('⏳ Локальная правка (нужен sync)', Colors.amberAccent),
+                          if (_doc.effectiveDiscountAmount > 0)
+                            _chip('🏷️ Скидка -${_doc.effectiveDiscountAmount.toStringAsFixed(2)} TJS', Colors.amber),
+                          if (_doc.isSynchronized)
                             _chip(
                               _doc.isDebt ? '⏳ В долг (0 TJS)' : '💳 Оплачено (${_doc.paidAmount.toStringAsFixed(2)} TJS)',
                               _doc.isDebt ? Colors.redAccent : const Color(0xFF10B981),
-                            ),
-                            const SizedBox(width: 8),
-                          ] else if (_doc.serverPurchaseId != null) ...[
+                            )
+                          else if (_doc.serverPurchaseId != null)
                             _chip('⏳ В ожидании на сервере', const Color(0xFFF59E0B)),
-                            const SizedBox(width: 8),
-                          ],
                           _chip('${_doc.matchedCount}/${_doc.items.length} привязано',
                               _doc.unmatchedCount == 0 ? const Color(0xFF10B981) : const Color(0xFFF59E0B)),
-                          const SizedBox(width: 8),
-                          if (_matcher.rememberedAliasesCount > 0 || _matcher.rememberedCorrectionsCount > 0) ...[
+                          if (_matcher.rememberedAliasesCount > 0 || _matcher.rememberedCorrectionsCount > 0)
                             _chip('🧠 Память: ${_matcher.rememberedAliasesCount + _matcher.rememberedCorrectionsCount} правил', const Color(0xFF38BDF8)),
-                            const SizedBox(width: 8),
-                          ],
-                          if (_doc.priceSpikeCount > 0) ...[
+                          if (_doc.priceSpikeCount > 0)
                             _chip('${_doc.priceSpikeCount} скачок цен', Colors.deepOrange),
-                            const SizedBox(width: 8),
-                          ],
                           if (_doc.mathErrorCount > 0)
                             _chip('${_doc.mathErrorCount} ошибка счета', Colors.red),
                         ],
@@ -2643,14 +2894,28 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
                       Expanded(
                         child: ElevatedButton.icon(
                           style: ElevatedButton.styleFrom(
-                            backgroundColor: _doc.isSynchronized ? Colors.grey.shade700 : const Color(0xFF10B981),
+                            backgroundColor: _doc.isSynchronized
+                                ? (_doc.hasUnsavedChanges ? const Color(0xFF0284C7) : Colors.grey.shade700)
+                                : const Color(0xFF10B981),
                             padding: const EdgeInsets.symmetric(vertical: 14),
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
                           ),
-                          icon: Icon(_doc.isSynchronized ? Icons.check : Icons.arrow_upward_rounded, color: Colors.white, size: 20),
-                          label: Text(_doc.isSynchronized ? 'Оприходовано' : 'В остатки',
-                              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
-                          onPressed: _doc.isSynchronized ? null : _submitToInventory,
+                          icon: Icon(
+                            _doc.isSynchronized
+                                ? (_doc.hasUnsavedChanges ? Icons.cloud_upload_rounded : Icons.check)
+                                : Icons.arrow_upward_rounded,
+                            color: Colors.white,
+                            size: 20,
+                          ),
+                          label: Text(
+                            _doc.isSynchronized
+                                ? (_doc.hasUnsavedChanges ? 'На сервер' : 'Оприходовано')
+                                : 'В остатки',
+                            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                          ),
+                          onPressed: _doc.isSynchronized
+                              ? (_doc.hasUnsavedChanges ? () => _pushSyncedUpdatesToServer() : null)
+                              : _submitToInventory,
                         ),
                       ),
                     ],
@@ -2769,10 +3034,32 @@ class _InvoiceReviewScreenState extends State<InvoiceReviewScreen> with WidgetsB
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Text(
-                  '${item.quantity} ${item.unit} × ${item.buyPrice.toStringAsFixed(2)} TJS',
-                  style: const TextStyle(color: Colors.white70, fontSize: 12),
+                Expanded(
+                  child: Wrap(
+                    spacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        '${item.quantity} ${item.unit} × ${item.buyPrice.toStringAsFixed(2)} TJS',
+                        style: const TextStyle(color: Colors.white70, fontSize: 12),
+                      ),
+                      if (item.discount > 0)
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                          decoration: BoxDecoration(
+                            color: Colors.amber.withOpacity(0.18),
+                            borderRadius: BorderRadius.circular(4),
+                            border: Border.all(color: Colors.amber.withOpacity(0.45)),
+                          ),
+                          child: Text(
+                            '-${item.discount.toStringAsFixed(2)} скидка',
+                            style: const TextStyle(color: Colors.amberAccent, fontSize: 10, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
+                const SizedBox(width: 8),
                 Text(
                   '${item.totalPrice.toStringAsFixed(2)} TJS',
                   style: const TextStyle(color: Color(0xFF10B981), fontSize: 15, fontWeight: FontWeight.bold),
@@ -3885,6 +4172,290 @@ class _InvoicePaymentSheetState extends State<_InvoicePaymentSheet> {
                     },
                     child: const Text(
                       'Подтвердить и оприходовать',
+                      style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _SupplierDiscountSheet extends StatefulWidget {
+  final double grossSubtotal;
+  final double initialDiscountAmount;
+
+  const _SupplierDiscountSheet({
+    required this.grossSubtotal,
+    required this.initialDiscountAmount,
+  });
+
+  @override
+  State<_SupplierDiscountSheet> createState() => _SupplierDiscountSheetState();
+}
+
+class _SupplierDiscountSheetState extends State<_SupplierDiscountSheet> {
+  String _mode = 'amount'; // 'amount' | 'percent'
+  late TextEditingController _inputCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _inputCtrl = TextEditingController(
+      text: widget.initialDiscountAmount > 0 ? widget.initialDiscountAmount.toStringAsFixed(2) : '',
+    );
+  }
+
+  @override
+  void dispose() {
+    _inputCtrl.dispose();
+    super.dispose();
+  }
+
+  double get _rawInputVal {
+    final cleaned = _inputCtrl.text.replaceAll(',', '.').replaceAll(RegExp(r'[^0-9.]'), '').trim();
+    final parsed = double.tryParse(cleaned) ?? 0.0;
+    return parsed > 0 ? parsed : 0.0;
+  }
+
+  double get _previewDiscount {
+    final gross = widget.grossSubtotal;
+    if (gross <= 0) return 0.0;
+    if (_mode == 'percent') {
+      final pct = _rawInputVal.clamp(0.0, 100.0);
+      return double.parse(((gross * pct) / 100.0).toStringAsFixed(2));
+    }
+    return double.parse(_rawInputVal.clamp(0.0, gross).toStringAsFixed(2));
+  }
+
+  double get _previewPercent {
+    final gross = widget.grossSubtotal;
+    if (gross <= 0) return 0.0;
+    return double.parse(((_previewDiscount / gross) * 100.0).toStringAsFixed(2));
+  }
+
+  double get _previewNet {
+    final net = widget.grossSubtotal - _previewDiscount;
+    return double.parse((net > 0 ? net : 0.0).toStringAsFixed(2));
+  }
+
+  void _switchMode(String nextMode) {
+    if (_mode == nextMode) return;
+    final currentDisc = _previewDiscount;
+    final currentPct = _previewPercent;
+    setState(() {
+      _mode = nextMode;
+      if (nextMode == 'percent') {
+        _inputCtrl.text = currentPct > 0 ? currentPct.toStringAsFixed(2) : '';
+      } else {
+        _inputCtrl.text = currentDisc > 0 ? currentDisc.toStringAsFixed(2) : '';
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final gross = widget.grossSubtotal;
+    final previewDisc = _previewDiscount;
+    final previewPct = _previewPercent;
+    final previewNet = _previewNet;
+
+    return Container(
+      padding: EdgeInsets.only(
+        bottom: MediaQuery.of(context).viewInsets.bottom + 20,
+        top: 18,
+        left: 20,
+        right: 20,
+      ),
+      decoration: const BoxDecoration(
+        color: Color(0xFF1E293B),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Row(
+                  children: [
+                    Icon(Icons.discount_rounded, color: Color(0xFF38BDF8), size: 22),
+                    SizedBox(width: 8),
+                    Text(
+                      'Скидка от поставщика',
+                      style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold),
+                    ),
+                  ],
+                ),
+                IconButton(
+                  icon: const Icon(Icons.close, color: Colors.white54),
+                  onPressed: () => Navigator.pop(context),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+
+            // Переключатель режима: Сумма vs Процент
+            Container(
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0F172A),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: InkWell(
+                      onTap: () => _switchMode('amount'),
+                      borderRadius: BorderRadius.circular(8),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: _mode == 'amount' ? const Color(0xFF0284C7) : Colors.transparent,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          'По сумме (TJS)',
+                          style: TextStyle(
+                            color: _mode == 'amount' ? Colors.white : Colors.white60,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: InkWell(
+                      onTap: () => _switchMode('percent'),
+                      borderRadius: BorderRadius.circular(8),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(vertical: 10),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: _mode == 'percent' ? const Color(0xFF0284C7) : Colors.transparent,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          'По процентам (%)',
+                          style: TextStyle(
+                            color: _mode == 'percent' ? Colors.white : Colors.white60,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 14),
+            Text(
+              _mode == 'percent'
+                  ? 'Процент скидки (0 – 100%):'
+                  : 'Сумма скидки (макс. ${gross.toStringAsFixed(2)} TJS):',
+              style: const TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _inputCtrl,
+              autofocus: true,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold),
+              decoration: InputDecoration(
+                hintText: _mode == 'percent' ? '0 %' : '0.00 TJS',
+                hintStyle: const TextStyle(color: Colors.white24),
+                suffixText: _mode == 'percent' ? '%' : 'TJS',
+                suffixStyle: const TextStyle(color: Color(0xFF38BDF8), fontWeight: FontWeight.bold),
+                filled: true,
+                fillColor: const Color(0xFF0F172A),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide: const BorderSide(color: Color(0xFF0284C7), width: 1.5),
+                ),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide: const BorderSide(color: Color(0xFF0284C7), width: 1.5),
+                ),
+              ),
+              onChanged: (_) => setState(() {}),
+            ),
+
+            const SizedBox(height: 14),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFF0F172A),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.white12),
+              ),
+              child: Column(
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Сумма товаров:', style: TextStyle(color: Colors.white60, fontSize: 13)),
+                      Text('${gross.toStringAsFixed(2)} TJS',
+                          style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Скидка:', style: TextStyle(color: Colors.amberAccent, fontWeight: FontWeight.bold, fontSize: 13)),
+                      Text('-${previewDisc.toStringAsFixed(2)} TJS (${previewPct.toStringAsFixed(2)}%)',
+                          style: const TextStyle(color: Colors.amberAccent, fontWeight: FontWeight.bold, fontSize: 13)),
+                    ],
+                  ),
+                  const Divider(color: Colors.white12, height: 16),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('Итого к оплате:', style: TextStyle(color: Color(0xFF10B981), fontWeight: FontWeight.bold, fontSize: 14)),
+                      Text('${previewNet.toStringAsFixed(2)} TJS',
+                          style: const TextStyle(color: Color(0xFF10B981), fontWeight: FontWeight.bold, fontSize: 16)),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                OutlinedButton(
+                  style: OutlinedButton.styleFrom(
+                    side: const BorderSide(color: Colors.white24),
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                  ),
+                  onPressed: () => Navigator.pop(context, {'mode': 'amount', 'value': 0.0}),
+                  child: const Text('Сбросить (0)', style: TextStyle(color: Colors.white70)),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: ElevatedButton(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: const Color(0xFF0284C7),
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                    ),
+                    onPressed: () => Navigator.pop(context, {
+                      'mode': _mode,
+                      'value': _rawInputVal,
+                    }),
+                    child: const Text(
+                      'Применить скидку',
                       style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 14),
                     ),
                   ),

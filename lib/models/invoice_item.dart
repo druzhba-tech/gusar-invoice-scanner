@@ -12,6 +12,7 @@ class InvoiceItem {
   double quantity;
   String unit;
   double buyPrice;
+  double discount;
   double totalPrice;
   String? barcode;
 
@@ -44,6 +45,7 @@ class InvoiceItem {
     required this.quantity,
     this.unit = 'шт',
     required this.buyPrice,
+    this.discount = 0.0,
     required this.totalPrice,
     this.barcode,
     this.matchedProductId,
@@ -63,11 +65,22 @@ class InvoiceItem {
     this.pieceBarcode,
   });
 
+  double get grossTotal => double.parse((quantity * buyPrice).toStringAsFixed(2));
+
+  double get netTotal {
+    final gross = quantity * buyPrice;
+    final net = gross - discount;
+    return double.parse((net > 0 ? net : 0.0).toStringAsFixed(2));
+  }
+
   bool get isMathValid {
-    if (quantity <= 0 || buyPrice <= 0 || totalPrice <= 0) return false;
-    final expectedTotal = quantity * buyPrice;
+    if (quantity <= 0 || buyPrice <= 0) return false;
+    final expectedGross = quantity * buyPrice;
+    final expectedNet = expectedGross - discount > 0 ? expectedGross - discount : 0.0;
+    if (totalPrice <= 0 && expectedNet > 0.01) return false;
     // Допуск расхождения до 0.50 TJS для компенсации бухгалтерских округлений в 1С
-    return (expectedTotal - totalPrice).abs() <= 0.50 || (expectedTotal > 0 && (expectedTotal - totalPrice).abs() / expectedTotal < 0.015);
+    return (expectedNet - totalPrice).abs() <= 0.50 ||
+        (expectedNet > 0 && (expectedNet - totalPrice).abs() / expectedNet < 0.015);
   }
 
   double? get priceChangePercent {
@@ -96,6 +109,7 @@ class InvoiceItem {
       'quantity': quantity,
       'unit': unit,
       'buy_price': buyPrice,
+      'discount': discount,
       'total_price': totalPrice,
       'barcode': barcode,
       'matched_product_id': matchedProductId,
@@ -136,6 +150,7 @@ class InvoiceItem {
       quantity: _toDoubleOrNull(json['quantity']) ?? 1.0,
       unit: json['unit']?.toString() ?? 'шт',
       buyPrice: _toDoubleOrNull(json['buy_price']) ?? 0.0,
+      discount: _toDoubleOrNull(json['discount']) ?? 0.0,
       totalPrice: _toDoubleOrNull(json['total_price']) ?? 0.0,
       barcode: json['barcode']?.toString(),
       matchedProductId: _toIntOrNull(json['matched_product_id']),

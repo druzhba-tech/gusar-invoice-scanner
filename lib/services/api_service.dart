@@ -41,10 +41,15 @@ List<Map<String, dynamic>> buildPendingPurchaseItemsPayload(List<InvoiceItem> it
         ? double.tryParse(item.currentRetailPrice!.toStringAsFixed(2))
         : null;
 
+    final double cleanDiscount = item.discount > 0
+        ? (double.tryParse(item.discount.clamp(0.0, item.grossTotal).toStringAsFixed(2)) ?? 0.0)
+        : 0.0;
+
     payload.add({
       'product_id': productId,
       'quantity': cleanQty > 0 ? cleanQty : 1.0,
       'buy_price': cleanBuy >= 0 ? cleanBuy : 0.0,
+      'discount': cleanDiscount,
       if (cleanRetail != null) 'retail_price': cleanRetail,
       if (cleanRetail != null) 'sell_price': cleanRetail,
     });
@@ -2281,6 +2286,165 @@ class ApiService {
     return nextSeq.toString();
   }
 
+  List<InvoiceItem> _parseServerPurchaseItems(List<dynamic> rawItems, int pId, {List<InvoiceItem>? previousItems}) {
+    final List<InvoiceItem> parsed = [];
+    for (final rawItem in rawItems) {
+      if (rawItem is! Map) continue;
+      final rawQty = rawItem['quantity'] ?? rawItem['batch_qty'] ?? rawItem['qty'] ?? 1.0;
+      final qty = (rawQty is num) ? rawQty.toDouble() : double.tryParse(rawQty.toString()) ?? 1.0;
+      final rawBuy = rawItem['buy_price'] ?? rawItem['price'] ?? rawItem['cost_price'] ?? 0.0;
+      final buy = (rawBuy is num) ? rawBuy.toDouble() : double.tryParse(rawBuy.toString()) ?? 0.0;
+      final rawDisc = rawItem['discount'] ?? 0.0;
+      final disc = (rawDisc is num) ? rawDisc.toDouble() : double.tryParse(rawDisc.toString()) ?? 0.0;
+      final rawTotal = rawItem['total_price'] ?? rawItem['total'];
+      final parsedTotal = rawTotal != null
+          ? ((rawTotal is num) ? rawTotal.toDouble() : double.tryParse(rawTotal.toString()) ?? 0.0)
+          : ((qty * buy - disc) > 0 ? (qty * buy - disc) : 0.0);
+      final rawRetail = rawItem['retail_price'] ?? rawItem['sell_price'] ?? rawItem['sale_price'];
+      final retail = rawRetail != null
+          ? ((rawRetail is num) ? rawRetail.toDouble() : double.tryParse(rawRetail.toString()))
+          : null;
+      final prodId = rawItem['product_id'] is int
+          ? rawItem['product_id'] as int
+          : int.tryParse(rawItem['product_id']?.toString() ?? '');
+      final rawName = (rawItem['product_name'] ?? rawItem['name'] ?? 'Товар').toString();
+      final rawBarcode = (rawItem['barcode'] ?? rawItem['code'] ?? '').toString().trim();
+
+      InvoiceItem? prev;
+      if (previousItems != null && prodId != null) {
+        for (final cand in previousItems) {
+          if (cand.matchedProductId == prodId) {
+            prev = cand;
+            break;
+          }
+        }
+      }
+
+      parsed.add(InvoiceItem(
+        id: (rawItem['id'] ?? rawItem['item_id'] ?? '${pId}_${parsed.length}').toString(),
+        rawName: rawName,
+        quantity: qty,
+        verifiedQuantity: qty,
+        buyPrice: buy,
+        discount: double.parse((disc > 0 ? disc : 0.0).toStringAsFixed(2)),
+        totalPrice: double.parse(parsedTotal.toStringAsFixed(2)),
+        unit: (rawItem['unit'] ?? prev?.unit ?? 'шт').toString(),
+        barcode: rawBarcode.isNotEmpty ? rawBarcode : prev?.barcode,
+        matchedProductId: prodId,
+        matchedProductName: rawName,
+        matchedBarcode: rawBarcode.isNotEmpty ? rawBarcode : prev?.matchedBarcode,
+        currentRetailPrice: (retail != null && retail > 0) ? retail : prev?.currentRetailPrice,
+        lastBuyPrice: prev?.lastBuyPrice,
+        matchConfidence: 1.0,
+        status: ItemStatus.verified,
+        isPieceBreakdown: prev?.isPieceBreakdown ?? false,
+        unitsPerPackage: prev?.unitsPerPackage,
+        packageQuantity: prev?.packageQuantity,
+        packageBuyPrice: prev?.packageBuyPrice,
+        pieceBarcode: prev?.pieceBarcode,
+      ));
+    }
+    return parsed;
+  }
+
+  bool _serverItemsDifferFromLocal(List<InvoiceItem> local, List<InvoiceItem> server) {
+    if (local.length != server.length) return true;
+    for (int i = 0; i < server.length; i++) {
+      final a = local[i];
+      final b = server[i];
+      if (a.matchedProductId != b.matchedProductId) return true;
+      if ((a.quantity - b.quantity).abs() > 0.001) return true;
+      if ((a.buyPrice - b.buyPrice).abs() > 0.01) return true;
+      if ((a.discount - b.discount).abs() > 0.01) return true;
+      if ((a.totalPrice - b.totalPrice).abs() > 0.01) return true;
+    }
+    return false;
+  }
+
+  // Получение актуальной версии одной накладной с сервера gusar.tj (включая скидки и правки сайта)
+  Future<InvoiceDocument?> fetchPurchaseById(
+    int serverPurchaseId, {
+    InvoiceDocument? existingLocal,
+  }) async {
+    if (serverPurchaseId <= 0) return null;
+    if (authToken == null || authToken!.isEmpty || authToken!.startsWith('session_')) {
+      await _trySilentReLogin();
+    }
+    final targetStoreId = jwtLockedStoreId ?? existingLocal?.storeId ?? currentStoreId;
+
+    try {
+      Response? resp;
+      try {
+        resp = await _dio.get('/api/purchases/$serverPurchaseId').timeout(const Duration(seconds: 10));
+      } on DioException catch (dioErr) {
+        if (dioErr.response?.statusCode == 401 && await _trySilentReLogin()) {
+          resp = await _dio.get('/api/purchases/$serverPurchaseId').timeout(const Duration(seconds: 10));
+        } else {
+          rethrow;
+        }
+      }
+
+      if (resp.statusCode != 200 || resp.data is! Map) return null;
+      final p = Map<String, dynamic>.from(resp.data as Map);
+      final pStoreId = p['store_id'] is int ? p['store_id'] as int : int.tryParse(p['store_id']?.toString() ?? '');
+      if (targetStoreId > 0 && pStoreId != null && pStoreId != targetStoreId) {
+        return null;
+      }
+
+      final int effectiveStoreId = pStoreId ?? (targetStoreId > 0 ? targetStoreId : 3);
+      final pStatus = (p['status'] ?? 'completed').toString().trim().toLowerCase();
+      if (pStatus == 'deleted' || pStatus == 'cancelled') return null;
+      final bool isPending = pStatus == 'pending' || pStatus == 'draft';
+
+      final supId = p['supplier_id'] is int ? p['supplier_id'] as int : int.tryParse(p['supplier_id']?.toString() ?? '');
+      final supName = (p['supplier_name'] ?? '').toString().trim();
+      final invNum = (p['invoice_number'] ?? p['invoice_no'] ?? '$serverPurchaseId').toString().trim();
+      final incNum = (p['incoming_invoice_number'] ?? p['incoming_number'] ?? existingLocal?.incomingNumber ?? '').toString().trim();
+      final rawTotal = p['total_amount'] ?? 0.0;
+      final total = (rawTotal is num) ? rawTotal.toDouble() : double.tryParse(rawTotal.toString()) ?? 0.0;
+      final rawDisc = p['discount_amount'] ?? 0.0;
+      final discAmt = (rawDisc is num) ? rawDisc.toDouble() : double.tryParse(rawDisc.toString()) ?? 0.0;
+      final rawPaid = p['paid_amount'] ?? 0.0;
+      final paid = (rawPaid is num) ? rawPaid.toDouble() : double.tryParse(rawPaid.toString()) ?? 0.0;
+      final dateStr = (p['purchase_date'] ?? p['created_at'] ?? '').toString();
+      final parsedDate = DateTime.tryParse(dateStr) ?? existingLocal?.invoiceDate ?? DateTime.now();
+
+      final List<InvoiceItem> serverItems = (p['items'] is List)
+          ? _parseServerPurchaseItems(p['items'] as List, serverPurchaseId, previousItems: existingLocal?.items)
+          : (existingLocal?.items ?? []);
+
+      final updatedDoc = InvoiceDocument(
+        id: existingLocal?.id ?? 'srv_${effectiveStoreId}_$serverPurchaseId',
+        storeId: effectiveStoreId,
+        accountUsername: existingLocal?.accountUsername,
+        supplierId: supId,
+        supplierName: supName.isNotEmpty ? supName : (existingLocal?.supplierName ?? 'Поставщик'),
+        invoiceNumber: invNum.isNotEmpty ? invNum : (existingLocal?.invoiceNumber ?? '$serverPurchaseId'),
+        incomingNumber: incNum,
+        invoiceDate: parsedDate,
+        totalAmount: double.parse(total.toStringAsFixed(2)),
+        discountAmount: double.parse((discAmt > 0 ? discAmt : 0.0).toStringAsFixed(2)),
+        paidAmount: double.parse(paid.toStringAsFixed(2)),
+        paymentSource: existingLocal?.paymentSource ?? 'cash_drawer',
+        items: serverItems.isNotEmpty ? serverItems : (existingLocal?.items ?? []),
+        pagePhotos: existingLocal?.pagePhotos ?? [],
+        driverSignaturePath: existingLocal?.driverSignaturePath,
+        discrepancyPhotos: existingLocal?.discrepancyPhotos ?? [],
+        status: isPending ? DocumentStatus.draft : DocumentStatus.synced,
+        isSynchronized: !isPending,
+        hasUnsavedChanges: false,
+        serverPurchaseId: serverPurchaseId,
+        createdAt: existingLocal?.createdAt ?? parsedDate,
+      );
+
+      await LocalStorageService().saveInvoice(updatedDoc);
+      return updatedDoc;
+    } catch (e) {
+      print('fetchPurchaseById($serverPurchaseId) warning: $e');
+      return null;
+    }
+  }
+
   // 6.2 Синхронизация накладных и их статусов для активного магазина (включая вход с другого аккаунта)
   Future<void> syncStoreInvoices({int? storeId, bool fastOnly = false}) async {
     final targetStoreId = (storeId != null && storeId > 0) ? storeId : currentStoreId;
@@ -2445,6 +2609,9 @@ class ApiService {
       final rawTotal = p['total_amount'] ?? p['total'] ?? p['amount'] ?? 0.0;
       final double pTotal = (rawTotal is num) ? rawTotal.toDouble() : double.tryParse(rawTotal.toString()) ?? 0.0;
 
+      final rawDisc = p['discount_amount'] ?? 0.0;
+      final double pDiscount = (rawDisc is num) ? rawDisc.toDouble() : double.tryParse(rawDisc.toString()) ?? 0.0;
+
       final rawPaid = p['paid_amount'] ?? p['amount_paid'] ?? 0.0;
       final double pPaid = (rawPaid is num) ? rawPaid.toDouble() : double.tryParse(rawPaid.toString()) ?? 0.0;
 
@@ -2509,39 +2676,79 @@ class ApiService {
 
       if (matchedLocal != null) {
         matchedLocalDocIds.add(matchedLocal.id);
+
+        // Если в телефоне есть неподтверждённые локальные правки (например, скидка дана в офлайне),
+        // сначала пытаемся отправить их на сервер, чтобы не затереть работу пользователя.
+        if (matchedLocal.hasUnsavedChanges) {
+          bool pushed = false;
+          try {
+            if (matchedLocal.isSynchronized || matchedLocal.status == DocumentStatus.approved) {
+              pushed = await submitPurchase(matchedLocal);
+            } else {
+              final srvId = await syncPendingDraft(matchedLocal);
+              pushed = srvId != null && srvId > 0 && !matchedLocal.hasUnsavedChanges;
+            }
+          } catch (_) {}
+          if (!pushed) {
+            continue;
+          }
+        }
+
         bool needsSave = false;
 
         if (pId != null && matchedLocal.serverPurchaseId != pId) {
           matchedLocal.serverPurchaseId = pId;
           needsSave = true;
         }
-        if (!isServerPending && (!matchedLocal.isSynchronized || matchedLocal.status != DocumentStatus.synced)) {
-          matchedLocal.isSynchronized = true;
-          matchedLocal.status = DocumentStatus.synced;
+        final nextStatus = isServerPending ? DocumentStatus.draft : DocumentStatus.synced;
+        final nextSynced = !isServerPending;
+        if (matchedLocal.isSynchronized != nextSynced || matchedLocal.status != nextStatus) {
+          matchedLocal.isSynchronized = nextSynced;
+          matchedLocal.status = nextStatus;
           needsSave = true;
         }
         if (matchedLocal.storeId != targetStoreId) {
           matchedLocal.storeId = targetStoreId;
           needsSave = true;
         }
-        if (supId != null && supId > 0 && matchedLocal.supplierId != supId) {
+        if (supId != matchedLocal.supplierId && (supId != null || matchedLocal.isSynchronized)) {
           matchedLocal.supplierId = supId;
           needsSave = true;
         }
-        if (supName.isNotEmpty && supName != 'Поставщик' && (matchedLocal.supplierName.isEmpty || matchedLocal.supplierName == 'Неизвестный поставщик')) {
+        if (supName.isNotEmpty && supName != 'Поставщик' && matchedLocal.supplierName != supName) {
           matchedLocal.supplierName = supName;
           needsSave = true;
         }
-        if ((matchedLocal.paidAmount - pPaid).abs() > 0.01 && (pPaid > 0 || matchedLocal.paidAmount == 0)) {
-          matchedLocal.paidAmount = pPaid;
+        if (effectiveInvNum.isNotEmpty && effectiveInvNum != 'б/н' && matchedLocal.invoiceNumber != effectiveInvNum) {
+          matchedLocal.invoiceNumber = effectiveInvNum;
           needsSave = true;
         }
-        if (matchedLocal.totalAmount <= 0 && pTotal > 0) {
-          matchedLocal.totalAmount = pTotal;
+        if ((matchedLocal.paidAmount - pPaid).abs() > 0.01) {
+          matchedLocal.paidAmount = double.parse(pPaid.toStringAsFixed(2));
           needsSave = true;
+        }
+        if ((matchedLocal.discountAmount - pDiscount).abs() > 0.01) {
+          matchedLocal.discountAmount = double.parse((pDiscount > 0 ? pDiscount : 0.0).toStringAsFixed(2));
+          needsSave = true;
+        }
+        if ((matchedLocal.totalAmount - pTotal).abs() > 0.01 && (pTotal > 0 || matchedLocal.isSynchronized)) {
+          matchedLocal.totalAmount = double.parse(pTotal.toStringAsFixed(2));
+          needsSave = true;
+        }
+        if (pId != null && p['items'] is List && (p['items'] as List).isNotEmpty) {
+          final serverItems = _parseServerPurchaseItems(
+            p['items'] as List,
+            pId,
+            previousItems: matchedLocal.items,
+          );
+          if (serverItems.isNotEmpty && _serverItemsDifferFromLocal(matchedLocal.items, serverItems)) {
+            matchedLocal.items = serverItems;
+            needsSave = true;
+          }
         }
 
         if (needsSave) {
+          matchedLocal.hasUnsavedChanges = false;
           await storage.saveInvoice(matchedLocal);
         }
       } else if (pId != null && pId > 0) {
@@ -2553,6 +2760,7 @@ class ApiService {
           'supId': supId,
           'supName': supName,
           'total': pTotal,
+          'discount': pDiscount,
           'paid': pPaid,
           'date': pDate,
           'isPending': isServerPending,
@@ -2591,36 +2799,14 @@ class ApiService {
         final int? supId = entry['supId'] as int?;
         final String supName = entry['supName'] as String;
         final double total = entry['total'] as double;
+        final double discount = (entry['discount'] as num?)?.toDouble() ?? 0.0;
         final double paid = entry['paid'] as double;
         final DateTime date = entry['date'] as DateTime;
         final bool isPending = entry['isPending'] == true;
 
         final List<InvoiceItem> itemsList = [];
         if (p['items'] is List && (p['items'] as List).isNotEmpty) {
-          for (final rawItem in (p['items'] as List)) {
-            if (rawItem is Map) {
-              final rawQty = rawItem['quantity'] ?? rawItem['batch_qty'] ?? rawItem['qty'] ?? 1.0;
-              final qty = (rawQty is num) ? rawQty.toDouble() : double.tryParse(rawQty.toString()) ?? 1.0;
-              final rawBuy = rawItem['buy_price'] ?? rawItem['price'] ?? rawItem['cost_price'] ?? 0.0;
-              final buy = (rawBuy is num) ? rawBuy.toDouble() : double.tryParse(rawBuy.toString()) ?? 0.0;
-              final prodId = rawItem['product_id'] is int ? rawItem['product_id'] as int : int.tryParse(rawItem['product_id']?.toString() ?? '');
-              final rawName = (rawItem['product_name'] ?? rawItem['name'] ?? 'Товар').toString();
-
-              itemsList.add(InvoiceItem(
-                id: (rawItem['id'] ?? rawItem['item_id'] ?? '${pId}_${itemsList.length}').toString(),
-                rawName: rawName,
-                quantity: qty,
-                verifiedQuantity: qty,
-                buyPrice: buy,
-                totalPrice: qty * buy,
-                unit: (rawItem['unit'] ?? 'шт').toString(),
-                matchedProductId: prodId,
-                matchedProductName: rawName,
-                matchConfidence: 1.0,
-                status: ItemStatus.verified,
-              ));
-            }
-          }
+          itemsList.addAll(_parseServerPurchaseItems(p['items'] as List, pId));
         } else if (breakdownFetchedCount < (fastOnly ? 3 : 10)) {
           breakdownFetchedCount++;
           try {
@@ -2671,11 +2857,13 @@ class ApiService {
           incomingNumber: incNum,
           invoiceDate: date,
           totalAmount: total,
+          discountAmount: discount,
           paidAmount: paid,
           items: itemsList,
           pagePhotos: photos,
           status: isPending ? DocumentStatus.draft : DocumentStatus.synced,
           isSynchronized: !isPending,
+          hasUnsavedChanges: false,
           serverPurchaseId: pId,
           createdAt: date,
         );
@@ -2756,7 +2944,10 @@ class ApiService {
               : null;
 
       final List<Map<String, dynamic>> itemsPayload = buildPendingPurchaseItemsPayload(document.items);
-      final double total = document.totalAmount > 0 ? document.totalAmount : document.calculatedTotal;
+      final double discountAmt = document.effectiveDiscountAmount;
+      final double total = document.totalAmount > 0
+          ? document.totalAmount
+          : ((document.grossSubtotal - discountAmt) > 0 ? (document.grossSubtotal - discountAmt) : 0.0);
       final double paid = document.paidAmount > 0 ? document.paidAmount : 0.0;
       final String effectivePaymentSource = paid > 0
           ? (document.paymentSource.trim().isNotEmpty ? document.paymentSource.trim() : 'cash_drawer')
@@ -2775,6 +2966,7 @@ class ApiService {
             'status': 'pending',
             'date': DateTime.now().toIso8601String(),
             'total_amount': double.parse(total.toStringAsFixed(2)),
+            'discount_amount': double.parse(discountAmt.toStringAsFixed(2)),
             'paid_amount': double.parse(paid.toStringAsFixed(2)),
             'payment_source': effectivePaymentSource,
             'source': effectivePaymentSource,
@@ -2788,6 +2980,8 @@ class ApiService {
               .put('/api/purchases/${document.serverPurchaseId}', data: buildPayload(cleanInvNum))
               .timeout(const Duration(seconds: 10));
           if (resp.statusCode == 200 || resp.statusCode == 201) {
+            document.hasUnsavedChanges = false;
+            await LocalStorageService().saveInvoice(document);
             return document.serverPurchaseId;
           }
         } on DioException catch (dioErr) {
@@ -2840,6 +3034,7 @@ class ApiService {
           if (srvNum.isNotEmpty) {
             document.invoiceNumber = srvNum;
           }
+          document.hasUnsavedChanges = false;
           await LocalStorageService().saveInvoice(document);
           return document.serverPurchaseId;
         }
@@ -2872,7 +3067,10 @@ class ApiService {
         document.invoiceNumber = rawInvNum;
       }
       final cleanInvNum = rawInvNum;
-      final double total = document.totalAmount > 0 ? document.totalAmount : document.calculatedTotal;
+      final double discountAmt = document.effectiveDiscountAmount;
+      final double total = document.totalAmount > 0
+          ? document.totalAmount
+          : ((document.grossSubtotal - discountAmt) > 0 ? (document.grossSubtotal - discountAmt) : 0.0);
       final double paid = isDebt ? 0.0 : document.paidAmount;
 
       // 1. Проверяем и валидируем контрагента:
@@ -2996,6 +3194,9 @@ class ApiService {
         final rawQty = item.verifiedQuantity > 0 ? item.verifiedQuantity : item.quantity;
         final double cleanQty = double.tryParse(rawQty.toStringAsFixed(3)) ?? rawQty;
         final double cleanBuy = item.buyPrice > 0 ? double.tryParse(item.buyPrice.toStringAsFixed(2)) ?? item.buyPrice : 0.01;
+        final double cleanDiscount = item.discount > 0
+            ? (double.tryParse(item.discount.clamp(0.0, item.grossTotal).toStringAsFixed(2)) ?? 0.0)
+            : 0.0;
         final double? cleanRetail = item.currentRetailPrice != null && item.currentRetailPrice! > 0
             ? double.tryParse(item.currentRetailPrice!.toStringAsFixed(2))
             : null;
@@ -3004,6 +3205,7 @@ class ApiService {
           'product_id': productId,
           'quantity': cleanQty > 0 ? cleanQty : 1.0,
           'buy_price': cleanBuy,
+          'discount': cleanDiscount,
           if (cleanRetail != null) 'retail_price': cleanRetail,
           if (cleanRetail != null) 'sell_price': cleanRetail,
         });
@@ -3036,6 +3238,7 @@ class ApiService {
         'date': nowIso,
         'status': 'completed',
         'total_amount': double.parse(total.toStringAsFixed(2)),
+        'discount_amount': double.parse(discountAmt.toStringAsFixed(2)),
         // Сумма оплаты и остаток долга по накладной
         'paid_amount': isDebt ? 0.0 : double.parse(paid.toStringAsFixed(2)),
         'amount_paid': isDebt ? 0.0 : double.parse(paid.toStringAsFixed(2)),
@@ -3080,6 +3283,7 @@ class ApiService {
             document.serverPurchaseId = parsedId;
           }
         }
+        document.hasUnsavedChanges = false;
         return true;
       } else {
         lastSubmitError = response.data?['error']?.toString() ?? response.data?['message']?.toString() ?? 'Ошибка сервера ${response.statusCode}';

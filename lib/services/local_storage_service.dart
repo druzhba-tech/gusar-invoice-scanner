@@ -26,7 +26,7 @@ class LocalStorageService {
 
     final db = await openDatabase(
       path,
-      version: 5,
+      version: 6,
       onCreate: (db, version) async {
         // Таблица локальных документов накладных
         await db.execute('''
@@ -39,12 +39,14 @@ class LocalStorageService {
             incoming_number TEXT,
             invoice_date TEXT,
             total_amount REAL,
+            discount_amount REAL DEFAULT 0,
             paid_amount REAL,
             payment_source TEXT,
             items_json TEXT,
             page_photos_json TEXT,
             status TEXT,
             is_synchronized INTEGER,
+            has_unsaved_changes INTEGER DEFAULT 0,
             server_purchase_id INTEGER,
             created_at TEXT,
             account_username TEXT
@@ -82,6 +84,12 @@ class LocalStorageService {
           await db.execute('ALTER TABLE invoices ADD COLUMN server_purchase_id INTEGER;');
         } catch (_) {}
         try {
+          await db.execute('ALTER TABLE invoices ADD COLUMN discount_amount REAL DEFAULT 0;');
+        } catch (_) {}
+        try {
+          await db.execute('ALTER TABLE invoices ADD COLUMN has_unsaved_changes INTEGER DEFAULT 0;');
+        } catch (_) {}
+        try {
           await db.execute('ALTER TABLE products_cache ADD COLUMN payload_json TEXT;');
         } catch (_) {}
         try {
@@ -103,6 +111,12 @@ class LocalStorageService {
     } catch (_) {}
     try {
       await db.execute('ALTER TABLE invoices ADD COLUMN server_purchase_id INTEGER;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE invoices ADD COLUMN discount_amount REAL DEFAULT 0;');
+    } catch (_) {}
+    try {
+      await db.execute('ALTER TABLE invoices ADD COLUMN has_unsaved_changes INTEGER DEFAULT 0;');
     } catch (_) {}
     try {
       await db.execute('ALTER TABLE products_cache ADD COLUMN payload_json TEXT;');
@@ -228,12 +242,14 @@ class LocalStorageService {
         'incoming_number': doc.incomingNumber,
         'invoice_date': doc.invoiceDate.toIso8601String(),
         'total_amount': doc.totalAmount,
+        'discount_amount': doc.discountAmount,
         'paid_amount': doc.paidAmount,
         'payment_source': doc.paymentSource,
         'items_json': jsonEncode(doc.items.map((i) => i.toJson()).toList()),
         'page_photos_json': jsonEncode(doc.pagePhotos),
         'status': doc.status.name,
         'is_synchronized': doc.isSynchronized ? 1 : 0,
+        'has_unsaved_changes': doc.hasUnsavedChanges ? 1 : 0,
         'server_purchase_id': doc.serverPurchaseId,
         'created_at': doc.createdAt.toIso8601String(),
         'account_username': (doc.accountUsername ?? '').trim().toLowerCase(),
@@ -274,10 +290,10 @@ class LocalStorageService {
         try {
           final singleRows = await db.rawQuery(
             "SELECT id, store_id, supplier_id, supplier_name, invoice_number, incoming_number, "
-            "invoice_date, total_amount, paid_amount, payment_source, "
+            "invoice_date, total_amount, discount_amount, paid_amount, payment_source, "
             "CASE WHEN LENGTH(items_json) > 1500000 THEN '' ELSE items_json END AS items_json, "
             "CASE WHEN LENGTH(page_photos_json) > 100000 THEN '[]' ELSE page_photos_json END AS page_photos_json, "
-            "status, is_synchronized, server_purchase_id, created_at, account_username "
+            "status, is_synchronized, has_unsaved_changes, server_purchase_id, created_at, account_username "
             "FROM invoices WHERE id = ? LIMIT 1",
             [docId],
           );
@@ -343,6 +359,11 @@ class LocalStorageService {
               ? rawTotal.toDouble()
               : (double.tryParse(rawTotal?.toString() ?? '0') ?? 0.0);
 
+          final rawDiscount = r['discount_amount'];
+          final double parsedDiscount = rawDiscount is num
+              ? rawDiscount.toDouble()
+              : (double.tryParse(rawDiscount?.toString() ?? '0') ?? 0.0);
+
           final rawPaid = r['paid_amount'];
           final double parsedPaid = rawPaid is num
               ? rawPaid.toDouble()
@@ -366,6 +387,7 @@ class LocalStorageService {
             incomingNumber: r['incoming_number']?.toString() ?? '',
             invoiceDate: docDate,
             totalAmount: parsedTotal,
+            discountAmount: parsedDiscount,
             paidAmount: parsedPaid,
             paymentSource: (r['payment_source']?.toString().trim().isNotEmpty == true)
                 ? r['payment_source'].toString().trim()
@@ -377,6 +399,7 @@ class LocalStorageService {
               orElse: () => DocumentStatus.draft,
             ),
             isSynchronized: r['is_synchronized'] == 1 || r['is_synchronized'] == true,
+            hasUnsavedChanges: r['has_unsaved_changes'] == 1 || r['has_unsaved_changes'] == true,
             serverPurchaseId: parsedSrvId,
             createdAt: createdDate,
           ));

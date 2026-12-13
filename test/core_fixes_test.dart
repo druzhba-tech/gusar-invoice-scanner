@@ -221,8 +221,48 @@ void main() {
       expect(payload.first['quantity'], 12.0);
       expect(payload.first['buy_price'], 11.5);
       expect(payload.first['retail_price'], 15.0);
+      expect(payload.first['discount'], 0.0);
       expect(payload.first.containsKey('name'), isFalse);
       expect(payload.first.containsKey('barcode'), isFalse);
+    });
+
+    test('InvoiceItem and InvoiceDocument preserve supplier discounts and net math validation', () {
+      final item = InvoiceItem(
+        id: 'disc_1',
+        rawName: 'Равғани офтобпараст',
+        quantity: 10,
+        unit: 'шт',
+        buyPrice: 25.0,
+        discount: 25.0,
+        totalPrice: 225.0,
+        matchedProductId: 58001,
+      );
+      expect(item.grossTotal, 250.0);
+      expect(item.netTotal, 225.0);
+      expect(item.isMathValid, isTrue);
+
+      final doc = InvoiceDocument(
+        id: 'inv_disc_1',
+        storeId: 3,
+        supplierName: 'Таъминкунанда',
+        invoiceNumber: '175',
+        invoiceDate: DateTime(2026, 12, 13),
+        totalAmount: 225.0,
+        discountAmount: 25.0,
+        hasUnsavedChanges: true,
+        items: [item],
+      );
+      expect(doc.grossSubtotal, 250.0);
+      expect(doc.effectiveDiscountAmount, 25.0);
+      expect(doc.calculatedTotal, 225.0);
+
+      final roundTrip = InvoiceDocument.fromJson(doc.toJson());
+      expect(roundTrip.discountAmount, 25.0);
+      expect(roundTrip.hasUnsavedChanges, isTrue);
+      expect(roundTrip.items.first.discount, 25.0);
+
+      final payload = buildPendingPurchaseItemsPayload(doc.items);
+      expect(payload.first['discount'], 25.0);
     });
   });
 }

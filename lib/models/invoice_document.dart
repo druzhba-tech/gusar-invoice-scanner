@@ -19,6 +19,7 @@ class InvoiceDocument {
   String incomingNumber;
   DateTime invoiceDate;
   double totalAmount;
+  double discountAmount;
   double paidAmount;
   String paymentSource; // 'cash_drawer', 'bank', 'owner_pocket'
   List<InvoiceItem> items;
@@ -27,6 +28,7 @@ class InvoiceDocument {
   List<String> discrepancyPhotos;
   DocumentStatus status;
   bool isSynchronized;
+  bool hasUnsavedChanges;
   int? serverPurchaseId;
   DateTime createdAt;
 
@@ -40,6 +42,7 @@ class InvoiceDocument {
     this.incomingNumber = '',
     required this.invoiceDate,
     required this.totalAmount,
+    this.discountAmount = 0.0,
     this.paidAmount = 0.0,
     this.paymentSource = 'cash_drawer',
     required this.items,
@@ -48,12 +51,34 @@ class InvoiceDocument {
     this.discrepancyPhotos = const [],
     this.status = DocumentStatus.draft,
     this.isSynchronized = false,
+    this.hasUnsavedChanges = false,
     this.serverPurchaseId,
     DateTime? createdAt,
   }) : createdAt = createdAt ?? DateTime.now();
 
+  double get grossSubtotal {
+    final sum = items.fold(0.0, (s, item) => s + item.grossTotal);
+    return double.parse(sum.toStringAsFixed(2));
+  }
+
+  double get itemsDiscountSum {
+    final sum = items.fold(0.0, (s, item) => s + item.discount);
+    return double.parse(sum.toStringAsFixed(2));
+  }
+
+  double get effectiveDiscountAmount {
+    final raw = discountAmount > 0 ? discountAmount : itemsDiscountSum;
+    final maxAllowed = grossSubtotal > 0 ? grossSubtotal : raw;
+    return double.parse(raw.clamp(0.0, maxAllowed).toStringAsFixed(2));
+  }
+
   double get calculatedTotal {
-    return items.fold(0.0, (sum, item) => sum + item.totalPrice);
+    final rawItemsSum = items.fold(0.0, (sum, item) => sum + item.totalPrice);
+    if (discountAmount > 0 && itemsDiscountSum <= 0.01) {
+      final net = rawItemsSum - discountAmount;
+      return double.parse((net > 0 ? net : 0.0).toStringAsFixed(2));
+    }
+    return double.parse(rawItemsSum.toStringAsFixed(2));
   }
 
   bool get isTotalConsistent {
@@ -88,6 +113,7 @@ class InvoiceDocument {
       'incoming_number': incomingNumber,
       'invoice_date': invoiceDate.toIso8601String(),
       'total_amount': totalAmount,
+      'discount_amount': discountAmount,
       'paid_amount': paidAmount,
       'payment_source': paymentSource,
       'items': items.map((i) => i.toJson()).toList(),
@@ -96,6 +122,7 @@ class InvoiceDocument {
       'discrepancy_photos': discrepancyPhotos,
       'status': status.name,
       'is_synchronized': isSynchronized ? 1 : 0,
+      'has_unsaved_changes': hasUnsavedChanges ? 1 : 0,
       'server_purchase_id': serverPurchaseId,
       'created_at': createdAt.toIso8601String(),
     };
@@ -116,6 +143,7 @@ class InvoiceDocument {
           ? DateTime.tryParse(json['invoice_date']) ?? DateTime.now() 
           : DateTime.now(),
       totalAmount: (json['total_amount'] as num?)?.toDouble() ?? 0.0,
+      discountAmount: (json['discount_amount'] as num?)?.toDouble() ?? 0.0,
       paidAmount: (json['paid_amount'] as num?)?.toDouble() ?? 0.0,
       paymentSource: (json['payment_source']?.toString().trim().isNotEmpty == true)
           ? json['payment_source'].toString().trim()
@@ -131,6 +159,7 @@ class InvoiceDocument {
         orElse: () => DocumentStatus.draft,
       ),
       isSynchronized: json['is_synchronized'] == 1 || json['is_synchronized'] == true,
+      hasUnsavedChanges: json['has_unsaved_changes'] == 1 || json['has_unsaved_changes'] == true,
       serverPurchaseId: parsedSrvId,
       createdAt: json['created_at'] != null 
           ? DateTime.tryParse(json['created_at']) ?? DateTime.now() 
