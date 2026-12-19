@@ -116,6 +116,7 @@ class _AddProductScreenState extends State<AddProductScreen> {
   void dispose() {
     _voiceTimer?.cancel();
     unawaited(_audioRecorder.dispose());
+    _deleteFileSilently(_activeRecordingPath);
     _nameCtrl.dispose();
     _barcodeCtrl.dispose();
     _pluCtrl.dispose();
@@ -427,6 +428,16 @@ class _AddProductScreenState extends State<AddProductScreen> {
     );
   }
 
+  void _deleteFileSilently(String? path) {
+    if (path == null || path.isEmpty) return;
+    try {
+      final f = File(path);
+      if (f.existsSync()) {
+        f.deleteSync();
+      }
+    } catch (_) {}
+  }
+
   Future<void> _toggleVoiceDictation() async {
     if (_voiceState is VoiceParseProcessing) return;
     if (_voiceState is VoiceParseRecording) {
@@ -450,6 +461,7 @@ class _AddProductScreenState extends State<AddProductScreen> {
       }
 
       final tempDir = await getTemporaryDirectory();
+      _deleteFileSilently(_activeRecordingPath);
       final path = '${tempDir.path}/gscan_voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
       _activeRecordingPath = path;
 
@@ -508,26 +520,28 @@ class _AddProductScreenState extends State<AddProductScreen> {
       });
       return;
     }
+    _activeRecordingPath = recordedPath;
+    await _parseSavedAudio(recordedPath);
+  }
 
+  Future<void> _retryLastVoiceRecording() async {
+    final path = _activeRecordingPath;
+    if (path == null || path.isEmpty || _voiceState is VoiceParseProcessing) return;
+    await _parseSavedAudio(path);
+  }
+
+  Future<void> _parseSavedAudio(String recordedPath) async {
     setState(() => _voiceState = const VoiceParseProcessing());
 
-    try {
-      final result = await _voiceService.transcribeAndParseAudio(recordedPath);
-      if (!mounted) return;
+    final result = await _voiceService.transcribeAndParseAudio(recordedPath);
+    if (!mounted) return;
 
-      if (result is VoiceParseSuccess) {
-        _applyVoiceDraft(result.draft);
-      }
-      setState(() => _voiceState = result);
-    } finally {
-      try {
-        final f = File(recordedPath);
-        if (await f.exists()) {
-          await f.delete();
-        }
-      } catch (_) {}
+    if (result is VoiceParseSuccess) {
+      _applyVoiceDraft(result.draft);
+      _deleteFileSilently(recordedPath);
       _activeRecordingPath = null;
     }
+    setState(() => _voiceState = result);
   }
 
   void _applyVoiceDraft(VoiceProductDraft draft) {
@@ -695,7 +709,9 @@ class _AddProductScreenState extends State<AddProductScreen> {
             const SizedBox(height: 12),
             _VoiceDictationCard(
               state: _voiceState,
+              canRetry: _activeRecordingPath != null && _voiceState is VoiceParseFailure,
               onToggle: _toggleVoiceDictation,
+              onRetry: _retryLastVoiceRecording,
             ),
             const SizedBox(height: 16),
 
@@ -1475,11 +1491,15 @@ class _AddProductScreenState extends State<AddProductScreen> {
 
 class _VoiceDictationCard extends StatelessWidget {
   final VoiceParseState state;
+  final bool canRetry;
   final VoidCallback onToggle;
+  final VoidCallback onRetry;
 
   const _VoiceDictationCard({
     required this.state,
+    required this.canRetry,
     required this.onToggle,
+    required this.onRetry,
   });
 
   @override
@@ -1582,9 +1602,30 @@ class _VoiceDictationCard extends StatelessWidget {
             ),
           ] else if (current is VoiceParseFailure) ...[
             const SizedBox(height: 8),
-            Text(
-              current.message,
-              style: const TextStyle(color: Color(0xFFFBBF24), fontSize: 11),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    current.message,
+                    style: const TextStyle(color: Color(0xFFFBBF24), fontSize: 11),
+                  ),
+                ),
+                if (canRetry) ...[
+                  const SizedBox(width: 8),
+                  TextButton.icon(
+                    onPressed: onRetry,
+                    style: TextButton.styleFrom(
+                      foregroundColor: Colors.white,
+                      backgroundColor: const Color(0xFFD97706),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      minimumSize: Size.zero,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    icon: const Icon(Icons.refresh_rounded, size: 14),
+                    label: const Text('Повторить', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600)),
+                  ),
+                ],
+              ],
             ),
           ],
         ],
