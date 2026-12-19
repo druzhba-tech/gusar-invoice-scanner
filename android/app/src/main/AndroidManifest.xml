@@ -19,6 +19,9 @@
     <!-- Vibration for barcode beeps -->
     <uses-permission android:name="android.permission.VIBRATE" />
 
+    <!-- Microphone for optional voice-to-form product dictation -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
     <!-- In-App Self-Update Permission -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 

@@ -1,7 +1,7 @@
 name: gusar_invoice_scanner
 description: "Мобильный терминал приёмки товаров по накладным и чекам для сети Gusar (gusar.tj)"
 publish_to: "none"
-version: 1.4.55+69
+version: 1.4.56+70
 
 environment:
   sdk: ">=3.0.0 <4.0.0"
@@ -43,6 +43,7 @@ dependencies:
   share_plus: ^10.0.0
   package_info_plus: ^8.0.0
   url_launcher: ^6.3.0
+  record: ^5.1.2
 
 dev_dependencies:
   flutter_test:

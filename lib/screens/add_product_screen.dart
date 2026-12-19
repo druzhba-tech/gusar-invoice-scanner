@@ -1,11 +1,14 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:record/record.dart';
 import '../models/product.dart';
 import '../services/api_service.dart';
+import '../services/voice_product_service.dart';
 import '../utils/image_utils.dart';
 import '../utils/top_notification.dart';
 import '../widgets/barcode_scanner_dialog.dart';
@@ -51,6 +54,11 @@ class _AddProductScreenState extends State<AddProductScreen> {
   File? _imageFile;
   int _imageRotationTurns = 0; // 0, 1, 2, 3 (для поворота на 90 градусов)
   bool _isSaving = false;
+  final AudioRecorder _audioRecorder = AudioRecorder();
+  final VoiceProductService _voiceService = VoiceProductService();
+  VoiceParseState _voiceState = const VoiceParseIdle();
+  Timer? _voiceTimer;
+  String? _activeRecordingPath;
 
   final List<String> _commonUnits = ['шт', 'кг', 'л', 'уп', 'пач', 'кор', 'бутыл'];
 
@@ -106,6 +114,8 @@ class _AddProductScreenState extends State<AddProductScreen> {
 
   @override
   void dispose() {
+    _voiceTimer?.cancel();
+    unawaited(_audioRecorder.dispose());
     _nameCtrl.dispose();
     _barcodeCtrl.dispose();
     _pluCtrl.dispose();
@@ -417,6 +427,150 @@ class _AddProductScreenState extends State<AddProductScreen> {
     );
   }
 
+  Future<void> _toggleVoiceDictation() async {
+    if (_voiceState is VoiceParseProcessing) return;
+    if (_voiceState is VoiceParseRecording) {
+      await _stopAndParseVoiceRecording();
+      return;
+    }
+    await _startVoiceRecording();
+  }
+
+  Future<void> _startVoiceRecording() async {
+    try {
+      final hasPerm = await _audioRecorder.hasPermission();
+      if (!mounted) return;
+      if (!hasPerm) {
+        setState(() {
+          _voiceState = const VoiceParseFailure(
+            'Нет доступа к микрофону. Разрешите микрофон в настройках телефона.',
+          );
+        });
+        return;
+      }
+
+      final tempDir = await getTemporaryDirectory();
+      final path = '${tempDir.path}/gscan_voice_${DateTime.now().millisecondsSinceEpoch}.m4a';
+      _activeRecordingPath = path;
+
+      await _audioRecorder.start(
+        const RecordConfig(
+          encoder: AudioEncoder.aacLc,
+          bitRate: 64000,
+          sampleRate: 16000,
+        ),
+        path: path,
+      );
+      if (!mounted) return;
+
+      _voiceTimer?.cancel();
+      setState(() => _voiceState = const VoiceParseRecording(0));
+      _voiceTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+        if (!mounted) {
+          timer.cancel();
+          return;
+        }
+        final current = _voiceState;
+        if (current is VoiceParseRecording) {
+          final nextSec = current.elapsedSeconds + 1;
+          if (nextSec >= 20) {
+            timer.cancel();
+            unawaited(_stopAndParseVoiceRecording());
+          } else {
+            setState(() => _voiceState = VoiceParseRecording(nextSec));
+          }
+        } else {
+          timer.cancel();
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _voiceState = VoiceParseFailure('Ошибка запуска микрофона: $e');
+      });
+    }
+  }
+
+  Future<void> _stopAndParseVoiceRecording() async {
+    _voiceTimer?.cancel();
+    String? recordedPath;
+    try {
+      recordedPath = await _audioRecorder.stop();
+    } catch (_) {
+      recordedPath = _activeRecordingPath;
+    }
+    recordedPath ??= _activeRecordingPath;
+    if (!mounted) return;
+
+    if (recordedPath == null || recordedPath.isEmpty) {
+      setState(() {
+        _voiceState = const VoiceParseFailure('Не удалось сохранить аудиозапись');
+      });
+      return;
+    }
+
+    setState(() => _voiceState = const VoiceParseProcessing());
+
+    try {
+      final result = await _voiceService.transcribeAndParseAudio(recordedPath);
+      if (!mounted) return;
+
+      if (result is VoiceParseSuccess) {
+        _applyVoiceDraft(result.draft);
+      }
+      setState(() => _voiceState = result);
+    } finally {
+      try {
+        final f = File(recordedPath);
+        if (await f.exists()) {
+          await f.delete();
+        }
+      } catch (_) {}
+      _activeRecordingPath = null;
+    }
+  }
+
+  void _applyVoiceDraft(VoiceProductDraft draft) {
+    if (draft.name != null && draft.name!.isNotEmpty) {
+      _nameCtrl.text = draft.name!;
+    }
+    if (draft.costPrice != null) {
+      _costPriceCtrl.text = draft.costPrice!.toStringAsFixed(2);
+    }
+    if (draft.retailPrice != null) {
+      _retailPriceCtrl.text = draft.retailPrice!.toStringAsFixed(2);
+    }
+    if (draft.wholesalePrice != null) {
+      _wholesalePriceCtrl.text = draft.wholesalePrice!.toStringAsFixed(2);
+    }
+    if (draft.unit != null && _commonUnits.contains(draft.unit)) {
+      _selectedUnit = draft.unit!;
+    }
+    if (draft.productType != null && draft.productType != _selectedType) {
+      _selectedType = draft.productType!;
+      if (_selectedType == ProductType.weight) {
+        _selectedUnit = 'кг';
+        if (_pluCtrl.text.trim().isEmpty) {
+          _generateNextPlu();
+        }
+      } else if (_selectedType == ProductType.internal && _barcodeCtrl.text.trim().isEmpty) {
+        _generateInternalCode();
+      }
+    }
+    if (draft.category != null && draft.category!.isNotEmpty) {
+      _categoryCtrl.text = draft.category!;
+    }
+
+    if (draft.costPrice != null &&
+        draft.retailPrice != null &&
+        draft.retailPrice! < draft.costPrice!) {
+      TopNotification.showWarning(
+        context,
+        'Внимание: цена продажи (${draft.retailPrice!.toStringAsFixed(2)}) ниже закупочной (${draft.costPrice!.toStringAsFixed(2)})! Проверьте цифры.',
+      );
+    }
+  }
+
   // Сохранение нового товара
   Future<void> _saveProduct() async {
     if (!_formKey.currentState!.validate()) return;
@@ -537,6 +691,11 @@ class _AddProductScreenState extends State<AddProductScreen> {
                   ),
                 ],
               ),
+            ),
+            const SizedBox(height: 12),
+            _VoiceDictationCard(
+              state: _voiceState,
+              onToggle: _toggleVoiceDictation,
             ),
             const SizedBox(height: 16),
 
@@ -1310,6 +1469,126 @@ class _AddProductScreenState extends State<AddProductScreen> {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _VoiceDictationCard extends StatelessWidget {
+  final VoiceParseState state;
+  final VoidCallback onToggle;
+
+  const _VoiceDictationCard({
+    required this.state,
+    required this.onToggle,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final bool isRecording = state is VoiceParseRecording;
+    final bool isProcessing = state is VoiceParseProcessing;
+    final VoiceParseState current = state;
+
+    Color borderColor = Colors.white12;
+    Color bgColor = const Color(0xFF1E293B);
+    if (isRecording) {
+      borderColor = const Color(0xFFEF4444);
+      bgColor = const Color(0xFF450A0A);
+    } else if (current is VoiceParseSuccess) {
+      borderColor = const Color(0xFF10B981);
+    } else if (current is VoiceParseFailure) {
+      borderColor = const Color(0xFFF59E0B);
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: bgColor,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: borderColor),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              InkWell(
+                onTap: isProcessing ? null : onToggle,
+                borderRadius: BorderRadius.circular(10),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: isRecording
+                        ? const Color(0xFFEF4444)
+                        : isProcessing
+                            ? const Color(0xFF334155)
+                            : const Color(0xFF2563EB),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (isProcessing)
+                        const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.white,
+                          ),
+                        )
+                      else
+                        Icon(
+                          isRecording ? Icons.stop_rounded : Icons.mic_rounded,
+                          color: Colors.white,
+                          size: 18,
+                        ),
+                      const SizedBox(width: 6),
+                      Text(
+                        isRecording
+                            ? 'Стоп (${(current as VoiceParseRecording).elapsedSeconds}с)'
+                            : isProcessing
+                                ? 'Распознаём...'
+                                : 'Голосом',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  isRecording
+                      ? 'Назовите товар, закупку и продажу...'
+                      : isProcessing
+                          ? 'Заполняем поля формы...'
+                          : 'Продиктуйте название и цены (напр. «Кола 1л, харид 8, фурӯш 11»)',
+                  style: const TextStyle(color: Colors.white70, fontSize: 12),
+                ),
+              ),
+            ],
+          ),
+          if (current is VoiceParseSuccess) ...[
+            const SizedBox(height: 8),
+            Text(
+              current.draft.transcript != null
+                  ? 'Распознано: «${current.draft.transcript}» — проверьте цифры перед сохранением!'
+                  : 'Поля заполнены — обязательно проверьте цены перед сохранением!',
+              style: const TextStyle(color: Color(0xFF34D399), fontSize: 11),
+            ),
+          ] else if (current is VoiceParseFailure) ...[
+            const SizedBox(height: 8),
+            Text(
+              current.message,
+              style: const TextStyle(color: Color(0xFFFBBF24), fontSize: 11),
+            ),
+          ],
+        ],
+      ),
     );
   }
 }
