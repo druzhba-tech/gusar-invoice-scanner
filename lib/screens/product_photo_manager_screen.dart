@@ -287,16 +287,35 @@ class _ProductPhotoManagerScreenState extends State<ProductPhotoManagerScreen> {
     );
 
     if (pickedProduct != null) {
-      await _matcher.saveAlias(record.supplierName, record.rawName, pickedProduct.id);
+      final res = await _matcher.saveAlias(
+        record.supplierName,
+        record.rawName,
+        pickedProduct.id,
+        buyPrice: pickedProduct.costPrice > 0 ? pickedProduct.costPrice : null,
+        replaceForRawName: true,
+      );
+      if (res.isRejected) {
+        if (mounted) {
+          TopNotification.showError(context, res.error ?? 'Сервер отклонил привязку (несовпадение категории/веса)');
+        }
+        return;
+      }
       if (record.invoiceId.isNotEmpty) {
         await _storage.rematchItemInInvoice(record.invoiceId, record.rawName, pickedProduct);
       }
       await _loadAllData();
       if (mounted) {
-        TopNotification.showSuccess(
-          context,
-          'Товар "${record.rawName}" привязан к "${pickedProduct.name}"!',
-        );
+        if (res.isRetryLater) {
+          TopNotification.showInfo(
+            context,
+            'Сохранено локально — синхронизируется с сервером при появлении сети',
+          );
+        } else {
+          TopNotification.showSuccess(
+            context,
+            'Товар "${record.rawName}" привязан к "${pickedProduct.name}"!',
+          );
+        }
       }
     }
   }
@@ -1212,6 +1231,8 @@ class _ProductEditorSheetState extends State<_ProductEditorSheet> {
 
       // 1. Обновляем реквизиты на сервере (PUT /api/products/:id)
       final res = await _api.updateProduct(updated);
+      final String? serverErr = _api.lastUpdateProductError;
+      final bool isQueuedOffline = _api.lastUpdateProductWasNetworkError;
       if (res != null) updated = res;
 
       // 2. Если фото выбрано/повернуто, отправляем на сервер (PATCH /api/products/:id/image)
@@ -1237,13 +1258,29 @@ class _ProductEditorSheetState extends State<_ProductEditorSheet> {
         if (photoUpdated != null) updated = photoUpdated;
       }
 
+      if (!mounted) return;
       setState(() => _isSaving = false);
 
-      if (mounted) {
-        TopNotification.showSuccess(context, 'Товар "$name" успешно обновлен в gusar.tj!');
-        widget.onProductUpdated(updated);
-        Navigator.pop(context);
+      if (serverErr != null) {
+        if (isQueuedOffline) {
+          TopNotification.showInfo(
+            context,
+            'Сохранено локально и поставлено в очередь синхронизации ($serverErr)',
+          );
+          widget.onProductUpdated(updated);
+          Navigator.pop(context);
+        } else {
+          TopNotification.showError(
+            context,
+            'Сервер отклонил изменение: $serverErr',
+          );
+        }
+        return;
       }
+
+      TopNotification.showSuccess(context, 'Товар "$name" успешно обновлен в gusar.tj!');
+      widget.onProductUpdated(updated);
+      Navigator.pop(context);
     } catch (e) {
       setState(() => _isSaving = false);
       if (mounted) {

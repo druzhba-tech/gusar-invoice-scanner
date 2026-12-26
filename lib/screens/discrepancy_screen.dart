@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/invoice_document.dart';
 import '../models/invoice_item.dart';
 import '../services/discrepancy_service.dart';
+import '../services/photo_retention_service.dart';
 import '../utils/top_notification.dart';
 
 class DiscrepancyScreen extends StatefulWidget {
@@ -60,7 +61,9 @@ class _DiscrepancyScreenState extends State<DiscrepancyScreen> {
     final picker = ImagePicker();
     final photo = await picker.pickImage(source: ImageSource.camera, imageQuality: 85);
     if (photo != null) {
-      setState(() => _defectPhotos.add(photo.path));
+      final durablePath = await PhotoRetentionService().persistPhoto(photo.path, prefix: 'disc');
+      if (!mounted) return;
+      setState(() => _defectPhotos.add(durablePath));
     }
   }
 

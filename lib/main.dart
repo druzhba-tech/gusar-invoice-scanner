@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'services/api_service.dart';
+import 'services/local_storage_service.dart';
 import 'services/matching_service.dart';
+import 'services/photo_retention_service.dart';
 import 'screens/home_screen.dart';
 import 'screens/login_screen.dart';
 
@@ -61,6 +63,16 @@ void main() async {
   } catch (e) {
     debugPrint('MatchingService init warning: $e');
   }
+
+  // Фоновая очистка локальных фото старше 90 дней (3 месяца) без удаления несинхронизированных черновиков
+  () async {
+    try {
+      final protected = await LocalStorageService().getProtectedUnsyncedPhotoPaths();
+      await PhotoRetentionService().pruneExpiredPhotos(protectedPaths: protected);
+    } catch (e) {
+      debugPrint('PhotoRetentionService startup warning: $e');
+    }
+  }();
 
   final prefs = await SharedPreferences.getInstance();
   final isAuth = prefs.getBool('is_authenticated') ?? false;

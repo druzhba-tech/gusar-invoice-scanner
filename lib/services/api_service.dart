@@ -57,6 +57,19 @@ List<Map<String, dynamic>> buildPendingPurchaseItemsPayload(List<InvoiceItem> it
   return payload;
 }
 
+/// Результат синхронизации синонима (алиаса) с сервером gusar.tj
+enum AliasSyncStatus { synced, retryLater, rejected }
+
+class AliasSyncResult {
+  final AliasSyncStatus status;
+  final String? error;
+  const AliasSyncResult(this.status, {this.error});
+
+  bool get isSynced => status == AliasSyncStatus.synced;
+  bool get isRejected => status == AliasSyncStatus.rejected;
+  bool get isRetryLater => status == AliasSyncStatus.retryLater;
+}
+
 class ApiService {
   static final ApiService _instance = ApiService._internal();
   factory ApiService() => _instance;
@@ -73,7 +86,10 @@ class ApiService {
   String? lastSubmitError;
   String? lastCreateProductError;
   String? lastUpdateProductError;
+  bool lastUpdateProductWasNetworkError = false;
+  String? lastSaveAliasError;
   bool _isRefreshingToken = false;
+  static const String _pendingProductQueueKey = 'pending_product_updates_queue_v1';
 
   String? _extractRoleFromJwt(String token) {
     try {
@@ -1494,26 +1510,28 @@ class ApiService {
   }
 
   // 4.1 Обновление данных существующего товара в базе gusar.tj (PUT /api/products/:id)
-  Future<Product?> updateProduct(Product product) async {
+  // При сетевом сбое ставит изменение в локальную очередь для повторной отправки.
+  Future<Product?> updateProduct(Product product, {bool enqueueOnNetworkError = true}) async {
     final idx = _cachedProducts.indexWhere((p) => p.id == product.id);
     Product? updated;
     lastUpdateProductError = null;
+    lastUpdateProductWasNetworkError = false;
+
+    final payload = <String, dynamic>{
+      'name': product.name.trim(),
+      'price': product.price,
+      'cost_price': product.costPrice,
+      if (product.wholesalePrice != null && product.wholesalePrice! > 0) 'wholesale_price': product.wholesalePrice,
+      if (product.barcode != null && product.barcode!.isNotEmpty) 'barcode': product.barcode!.trim(),
+      'category': product.category ?? 'Продукты',
+      'unit': product.unit,
+      'product_type': product.productType.idName,
+      if (product.pluCode != null && product.pluCode!.isNotEmpty) 'plu_code': product.pluCode,
+      'store_id': currentStoreId,
+      'storeId': currentStoreId,
+    };
 
     try {
-      final payload = {
-        'name': product.name.trim(),
-        'price': product.price,
-        'cost_price': product.costPrice,
-        if (product.wholesalePrice != null && product.wholesalePrice! > 0) 'wholesale_price': product.wholesalePrice,
-        if (product.barcode != null && product.barcode!.isNotEmpty) 'barcode': product.barcode!.trim(),
-        'category': product.category ?? 'Продукты',
-        'unit': product.unit,
-        'product_type': product.productType.idName,
-        if (product.pluCode != null && product.pluCode!.isNotEmpty) 'plu_code': product.pluCode,
-        'store_id': currentStoreId,
-        'storeId': currentStoreId,
-      };
-
       Response response;
       try {
         response = await _dio.put(
@@ -1549,11 +1567,20 @@ class ApiService {
       final serverMsg = (respData is Map)
           ? (respData['error'] ?? respData['message'])?.toString()
           : null;
+      final bool isNetwork = code == null || code >= 500 || code == 408 || code == 429;
+      lastUpdateProductWasNetworkError = isNetwork;
       lastUpdateProductError = serverMsg ??
           (code != null ? 'Ошибка сервера (HTTP $code)' : (dioErr.message ?? 'Ошибка сети'));
+      if (isNetwork && enqueueOnNetworkError) {
+        await _enqueuePendingProductUpdate(product.id, payload);
+      }
       print('Update product on gusar.tj error ($code): $lastUpdateProductError');
     } catch (e) {
+      lastUpdateProductWasNetworkError = true;
       lastUpdateProductError = e.toString();
+      if (enqueueOnNetworkError) {
+        await _enqueuePendingProductUpdate(product.id, payload);
+      }
       print('Update product on gusar.tj error: $e');
     }
 
@@ -1569,6 +1596,76 @@ class ApiService {
     }
     _addOrUpdateCachedProduct(updated);
     return updated;
+  }
+
+  Future<void> _enqueuePendingProductUpdate(int productId, Map<String, dynamic> payload) async {
+    if (productId <= 0 || productId >= 100000000) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_pendingProductQueueKey);
+      final Map<String, dynamic> queue = (raw != null && raw.isNotEmpty)
+          ? Map<String, dynamic>.from(jsonDecode(raw) as Map)
+          : <String, dynamic>{};
+      queue['$currentStoreId::$productId'] = {
+        'product_id': productId,
+        'store_id': currentStoreId,
+        'payload': payload,
+        'updated_at': DateTime.now().toIso8601String(),
+      };
+      await prefs.setString(_pendingProductQueueKey, jsonEncode(queue));
+    } catch (e) {
+      print('_enqueuePendingProductUpdate warning: $e');
+    }
+  }
+
+  /// Повторно отправляет все накопленные офлайн-изменения товаров на сервер gusar.tj
+  Future<int> flushPendingProductUpdates() async {
+    int flushed = 0;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_pendingProductQueueKey);
+      if (raw == null || raw.isEmpty) return 0;
+      final Map<String, dynamic> queue = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+      if (queue.isEmpty) return 0;
+
+      final keys = queue.keys.toList();
+      for (final k in keys) {
+        final entry = queue[k];
+        if (entry is! Map) {
+          queue.remove(k);
+          continue;
+        }
+        final pid = int.tryParse(entry['product_id']?.toString() ?? '') ?? 0;
+        final payload = entry['payload'];
+        if (pid <= 0 || payload is! Map) {
+          queue.remove(k);
+          continue;
+        }
+        try {
+          final resp = await _dio.put(
+            '/api/products/$pid',
+            data: Map<String, dynamic>.from(payload),
+          ).timeout(const Duration(seconds: 15));
+          if (resp.statusCode == 200 || resp.statusCode == 201) {
+            queue.remove(k);
+            flushed++;
+          }
+        } on DioException catch (dioErr) {
+          final code = dioErr.response?.statusCode;
+          // 400/403/404 не повторяем бесконечно — сервер отклонил изменение
+          if (code != null && code >= 400 && code < 500 && code != 401 && code != 408 && code != 429) {
+            print('flushPendingProductUpdates rejected ($code) for #$pid: ${dioErr.response?.data}');
+            queue.remove(k);
+          }
+        } catch (e) {
+          print('flushPendingProductUpdates network warning (#$pid): $e');
+        }
+      }
+      await prefs.setString(_pendingProductQueueKey, jsonEncode(queue));
+    } catch (e) {
+      print('flushPendingProductUpdates warning: $e');
+    }
+    return flushed;
   }
 
   // 4.2 Загрузка фото товара на сервер gusar.tj в формате Base64 (PATCH /api/products/:id/image)
@@ -2893,17 +2990,22 @@ class ApiService {
     return [];
   }
 
-  Future<void> saveSupplierAliasOnServer({
+  Future<AliasSyncResult> saveSupplierAliasOnServer({
     required String supplierName,
     required String rawName,
     required int productId,
     int? supplierId,
     int? storeId,
+    double? buyPrice,
+    bool replaceForRawName = false,
   }) async {
+    lastSaveAliasError = null;
     final targetStoreId = jwtLockedStoreId ?? storeId ?? currentStoreId;
-    if (targetStoreId <= 0 || productId <= 0 || productId >= 100000000) return;
+    if (targetStoreId <= 0 || productId <= 0 || productId >= 100000000) {
+      return const AliasSyncResult(AliasSyncStatus.rejected, error: 'Некорректный ID магазина или товара');
+    }
     try {
-      await _dio.post(
+      final resp = await _dio.post(
         '/api/supplier-aliases',
         data: {
           'store_id': targetStoreId,
@@ -2911,10 +3013,72 @@ class ApiService {
           'raw_name': rawName.trim(),
           'product_id': productId,
           if (supplierId != null && supplierId > 0 && supplierId < 1000000) 'supplier_id': supplierId,
+          if (buyPrice != null && buyPrice > 0) 'buy_price': buyPrice,
+          if (replaceForRawName) 'replace_for_raw_name': true,
         },
-      ).timeout(const Duration(seconds: 8));
+      ).timeout(const Duration(seconds: 10));
+      if (resp.statusCode == 200 || resp.statusCode == 201) {
+        return const AliasSyncResult(AliasSyncStatus.synced);
+      }
+      final err = 'HTTP ${resp.statusCode}';
+      lastSaveAliasError = err;
+      return AliasSyncResult(AliasSyncStatus.retryLater, error: err);
+    } on DioException catch (dioErr) {
+      final code = dioErr.response?.statusCode;
+      final respData = dioErr.response?.data;
+      final serverMsg = (respData is Map)
+          ? (respData['error'] ?? respData['message'])?.toString()
+          : null;
+      final msg = serverMsg ?? (code != null ? 'HTTP $code' : (dioErr.message ?? 'Ошибка сети'));
+      lastSaveAliasError = msg;
+      print('saveSupplierAliasOnServer warning ($code): $msg');
+      if (code != null && code >= 400 && code < 500 && code != 401 && code != 408 && code != 429) {
+        return AliasSyncResult(AliasSyncStatus.rejected, error: msg);
+      }
+      return AliasSyncResult(AliasSyncStatus.retryLater, error: msg);
     } catch (e) {
-      print('saveSupplierAliasOnServer warning: $e');
+      final msg = e.toString();
+      lastSaveAliasError = msg;
+      print('saveSupplierAliasOnServer warning: $msg');
+      return AliasSyncResult(AliasSyncStatus.retryLater, error: msg);
+    }
+  }
+
+  Future<AliasSyncResult> deleteSupplierAliasOnServer({
+    required String supplierName,
+    required String rawName,
+    int? productId,
+    int? storeId,
+  }) async {
+    final targetStoreId = jwtLockedStoreId ?? storeId ?? currentStoreId;
+    if (targetStoreId <= 0 || rawName.trim().isEmpty) {
+      return const AliasSyncResult(AliasSyncStatus.rejected, error: 'Некорректные данные для удаления');
+    }
+    try {
+      final resp = await _dio.delete(
+        '/api/supplier-aliases',
+        data: {
+          'store_id': targetStoreId,
+          'supplier_name': supplierName.trim(),
+          'raw_name': rawName.trim(),
+          if (productId != null && productId > 0 && productId < 100000000) 'product_id': productId,
+        },
+      ).timeout(const Duration(seconds: 10));
+      if (resp.statusCode == 200 || resp.statusCode == 204) {
+        return const AliasSyncResult(AliasSyncStatus.synced);
+      }
+      return AliasSyncResult(AliasSyncStatus.retryLater, error: 'HTTP ${resp.statusCode}');
+    } on DioException catch (dioErr) {
+      final code = dioErr.response?.statusCode;
+      final msg = dioErr.message ?? 'HTTP $code';
+      print('deleteSupplierAliasOnServer warning ($code): $msg');
+      if (code != null && code >= 400 && code < 500 && code != 401 && code != 408 && code != 429) {
+        return AliasSyncResult(AliasSyncStatus.rejected, error: msg);
+      }
+      return AliasSyncResult(AliasSyncStatus.retryLater, error: msg);
+    } catch (e) {
+      print('deleteSupplierAliasOnServer warning: $e');
+      return AliasSyncResult(AliasSyncStatus.retryLater, error: e.toString());
     }
   }
 

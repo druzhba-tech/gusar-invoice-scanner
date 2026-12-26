@@ -6,6 +6,7 @@ import '../models/invoice_document.dart';
 import '../models/invoice_item.dart';
 import '../models/product.dart';
 import '../utils/image_utils.dart';
+import 'photo_retention_service.dart';
 
 class LocalStorageService {
   static final LocalStorageService _instance = LocalStorageService._internal();
@@ -226,7 +227,8 @@ class LocalStorageService {
           optimizedPhotos.add(filePath);
         } catch (_) {}
       } else {
-        optimizedPhotos.add(trimmed);
+        final durablePath = await PhotoRetentionService().persistPhoto(trimmed, prefix: 'inv');
+        optimizedPhotos.add(durablePath);
       }
     }
     doc.pagePhotos = optimizedPhotos;
@@ -499,6 +501,19 @@ class LocalStorageService {
   Future<List<InvoiceDocument>> getUnsynchronizedInvoices() async {
     final allDocs = await getLocalInvoices();
     return allDocs.where((d) => !d.isSynchronized).toList();
+  }
+
+  // 8.1 Защита фото несинхронизированных черновиков от авто-удаления (90 дней)
+  Future<Set<String>> getProtectedUnsyncedPhotoPaths() async {
+    final protected = <String>{};
+    try {
+      final docs = await getUnsynchronizedInvoices();
+      for (final d in docs) {
+        protected.addAll(d.pagePhotos);
+        protected.addAll(d.discrepancyPhotos);
+      }
+    } catch (_) {}
+    return protected;
   }
 
   // 9. Очистить все связки товаров внутри локальных накладных

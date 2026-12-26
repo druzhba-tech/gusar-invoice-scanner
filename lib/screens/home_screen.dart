@@ -56,7 +56,9 @@ class _HomeScreenState extends State<HomeScreen> {
     });
     _initSharedFilesListener();
     _loadData();
-    MatchingService().syncFromServer().catchError((_) {});
+    MatchingService().syncFromServer().catchError((e) {
+      debugPrint('home syncFromServer warning: $e');
+    });
     _checkUpdates();
   }
 

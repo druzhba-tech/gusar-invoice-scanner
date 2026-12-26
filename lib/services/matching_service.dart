@@ -8,10 +8,10 @@ import 'api_service.dart';
 import 'invoice_template_service.dart';
 
 /// Единая фонетическая нормализация (русский + таджикский: ё=е, ый=ий, ғ=г, қ=к, ҳ=х, ӯ=у, ҷ=ч, ӣ=и)
-/// Позволяет точно сопоставлять «сок добрий» с «Сок Добрый Яблочный» даже при опечатках
+/// Позволяет точно сопоставлять «сок добрий» с «Сок Добрый Яблочный», а также «0,650 кг» = «650г», «0,5л» = «500мл»
 String normalizeProductNameForMatch(String text) {
   final decoded = CyrillicDecoder.decode(text);
-  return decoded
+  var out = decoded
       .toLowerCase()
       .replaceAll('ё', 'е')
       .replaceAll('ғ', 'г')
@@ -19,7 +19,48 @@ String normalizeProductNameForMatch(String text) {
       .replaceAll('ҳ', 'х')
       .replaceAll('ӯ', 'у')
       .replaceAll('ҷ', 'ч')
-      .replaceAll('ӣ', 'и')
+      .replaceAll('ӣ', 'и');
+
+  // Унификация десятичных дробей и единиц измерения ДО удаления знаков препинания
+  out = out.replaceAll(',', '.');
+  out = out.replaceAllMapped(
+    RegExp(r'(\d+(?:\.\d+)?)\s*(кг|kg)(?![\p{L}])', unicode: true),
+    (m) {
+      final v = double.tryParse(m.group(1) ?? '');
+      if (v == null || v <= 0) return m.group(0) ?? '';
+      final g = (v * 1000).round();
+      return ' ${g}г ';
+    },
+  );
+  out = out.replaceAllMapped(
+    RegExp(r'(\d+(?:\.\d+)?)\s*(литр(?:а|ов)?|л\.?|l)(?![\p{L}])', unicode: true),
+    (m) {
+      final v = double.tryParse(m.group(1) ?? '');
+      if (v == null || v <= 0) return m.group(0) ?? '';
+      final ml = (v * 1000).round();
+      return ' ${ml}мл ';
+    },
+  );
+  out = out.replaceAllMapped(
+    RegExp(r'(\d+(?:\.\d+)?)\s*(гр\.?|г\.?|gr\.?|g)(?![\p{L}])', unicode: true),
+    (m) {
+      final v = double.tryParse(m.group(1) ?? '');
+      if (v == null || v <= 0) return m.group(0) ?? '';
+      final g = (v == v.roundToDouble()) ? v.round().toString() : v.toString();
+      return ' ${g}г ';
+    },
+  );
+  out = out.replaceAllMapped(
+    RegExp(r'(\d+(?:\.\d+)?)\s*(мл\.?|ml)(?![\p{L}])', unicode: true),
+    (m) {
+      final v = double.tryParse(m.group(1) ?? '');
+      if (v == null || v <= 0) return m.group(0) ?? '';
+      final ml = (v == v.roundToDouble()) ? v.round().toString() : v.toString();
+      return ' ${ml}мл ';
+    },
+  );
+
+  return out
       .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), ' ')
       .replaceAll(RegExp(r'ый(?=\s|$)'), 'ий')
       .replaceAll(RegExp(r'\s+'), ' ')
@@ -52,15 +93,22 @@ class MatchingService {
   // Память контрагентов: "rawSupplierOcr" -> { id: 1, name: "ООО Оби Зулол" }
   Map<String, Map<String, dynamic>> _supplierAliases = {};
 
+  static const String _pendingAliasUpsertsKey = 'pending_alias_upsert_queue_v1';
+  static const String _pendingAliasDeletesKey = 'pending_alias_delete_queue_v1';
+
   // Очистка всех связок товаров (пользовательский запрос "почисти все связанные товары")
   Future<void> clearAllAliases() async {
     _aliasDictionary.clear();
+    _multiAliases.clear();
     _correctionsDictionary.clear();
     _supplierAliases.clear();
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove('supplier_aliases_dict');
+    await prefs.remove('supplier_multi_aliases_dict');
     await prefs.remove('ocr_corrections_dict');
     await prefs.remove('counterparty_aliases_dict');
+    await prefs.remove(_pendingAliasUpsertsKey);
+    await prefs.remove(_pendingAliasDeletesKey);
     await prefs.setBool('aliases_cleaned_v1429', true);
   }
 
@@ -69,15 +117,46 @@ class MatchingService {
     return ApiService().currentStoreId > 0 ? ApiService().currentStoreId : 3;
   }
 
-  // Удаление конкретной связки (с изоляцией по store_id)
-  Future<void> removeAlias(String supplierName, String rawName, {int? storeId}) async {
+  // Удаление конкретной связки (локально + сервер gusar.tj с офлайн-очередью)
+  Future<AliasSyncResult> removeAlias(String supplierName, String rawName, {int? storeId, int? productId}) async {
     final sid = _resolveStoreId(storeId);
     final key = _buildKey(supplierName, rawName, storeId: sid);
     final globalKey = 's$sid::global::${_normalizeText(rawName)}';
     _aliasDictionary.remove(key);
-    _aliasDictionary.remove(globalKey);
+    _multiAliases.remove(key);
+    if (productId != null && productId > 0) {
+      final list = List<int>.from(_multiAliases[globalKey] ?? const <int>[]);
+      list.remove(productId);
+      if (list.isEmpty) {
+        _multiAliases.remove(globalKey);
+        _aliasDictionary.remove(globalKey);
+      } else {
+        _multiAliases[globalKey] = list;
+        if (list.length == 1) _aliasDictionary[globalKey] = list.first;
+      }
+    } else {
+      _aliasDictionary.remove(globalKey);
+      _multiAliases.remove(globalKey);
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('supplier_aliases_dict', jsonEncode(_aliasDictionary));
+    await prefs.setString('supplier_multi_aliases_dict', jsonEncode(_multiAliases));
+
+    final result = await ApiService().deleteSupplierAliasOnServer(
+      supplierName: supplierName,
+      rawName: rawName,
+      productId: productId,
+      storeId: sid,
+    );
+    if (result.isRetryLater) {
+      await _enqueuePendingAliasDelete(
+        storeId: sid,
+        supplierName: supplierName,
+        rawName: rawName,
+        productId: productId,
+      );
+    }
+    return result;
   }
 
   Future<void> init() async {
@@ -178,7 +257,14 @@ class MatchingService {
 
   String _buildKey(String supplier, String rawName, {int? storeId}) {
     final sid = _resolveStoreId(storeId);
-    return 's$sid::${supplier.trim().toLowerCase()}::${_normalizeText(rawName)}';
+    final supNorm = _normalizeText(supplier);
+    final effectiveSup = supNorm.isNotEmpty ? supNorm : 'default';
+    return 's$sid::$effectiveSup::${_normalizeText(rawName)}';
+  }
+
+  String _buildSupplierIdKey(int supplierId, String rawName, {int? storeId}) {
+    final sid = _resolveStoreId(storeId);
+    return 's$sid::supid::$supplierId::${_normalizeText(rawName)}';
   }
 
   // 1. Привязать навсегда по сканированию штрихкода (Scan to Bind)
@@ -204,9 +290,109 @@ class MatchingService {
     return false;
   }
 
-  // Синхронизация централизованного словаря синонимов с сервером gusar.tj для текущего магазина
+  Future<void> _enqueuePendingAliasUpsert({
+    required int storeId,
+    required String supplierName,
+    required String rawName,
+    required int productId,
+    int? supplierId,
+    double? buyPrice,
+    bool replaceForRawName = false,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_pendingAliasUpsertsKey);
+    final List<dynamic> list = (raw != null && raw.isNotEmpty) ? List<dynamic>.from(jsonDecode(raw) as List) : <dynamic>[];
+    final key = '$storeId::${_normalizeText(supplierName)}::${_normalizeText(rawName)}';
+    list.removeWhere((e) => e is Map && e['dedup_key'] == key);
+    list.add({
+      'dedup_key': key,
+      'store_id': storeId,
+      'supplier_name': supplierName.trim(),
+      'raw_name': rawName.trim(),
+      'product_id': productId,
+      if (supplierId != null && supplierId > 0) 'supplier_id': supplierId,
+      if (buyPrice != null && buyPrice > 0) 'buy_price': buyPrice,
+      'replace_for_raw_name': replaceForRawName,
+    });
+    await prefs.setString(_pendingAliasUpsertsKey, jsonEncode(list));
+  }
+
+  Future<void> _enqueuePendingAliasDelete({
+    required int storeId,
+    required String supplierName,
+    required String rawName,
+    int? productId,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_pendingAliasDeletesKey);
+    final List<dynamic> list = (raw != null && raw.isNotEmpty) ? List<dynamic>.from(jsonDecode(raw) as List) : <dynamic>[];
+    final key = '$storeId::${_normalizeText(supplierName)}::${_normalizeText(rawName)}::${productId ?? 0}';
+    list.removeWhere((e) => e is Map && e['dedup_key'] == key);
+    list.add({
+      'dedup_key': key,
+      'store_id': storeId,
+      'supplier_name': supplierName.trim(),
+      'raw_name': rawName.trim(),
+      if (productId != null && productId > 0) 'product_id': productId,
+    });
+    await prefs.setString(_pendingAliasDeletesKey, jsonEncode(list));
+  }
+
+  Future<void> flushPendingAliasOps() async {
+    final prefs = await SharedPreferences.getInstance();
+
+    final rawDeletes = prefs.getString(_pendingAliasDeletesKey);
+    if (rawDeletes != null && rawDeletes.isNotEmpty) {
+      final List<dynamic> pending = List<dynamic>.from(jsonDecode(rawDeletes) as List);
+      final List<dynamic> remaining = [];
+      for (final item in pending) {
+        if (item is! Map) continue;
+        final res = await ApiService().deleteSupplierAliasOnServer(
+          supplierName: (item['supplier_name'] ?? '').toString(),
+          rawName: (item['raw_name'] ?? '').toString(),
+          productId: int.tryParse(item['product_id']?.toString() ?? ''),
+          storeId: int.tryParse(item['store_id']?.toString() ?? ''),
+        );
+        if (res.isRetryLater) remaining.add(item);
+      }
+      await prefs.setString(_pendingAliasDeletesKey, jsonEncode(remaining));
+    }
+
+    final rawUpserts = prefs.getString(_pendingAliasUpsertsKey);
+    if (rawUpserts != null && rawUpserts.isNotEmpty) {
+      final List<dynamic> pending = List<dynamic>.from(jsonDecode(rawUpserts) as List);
+      final List<dynamic> remaining = [];
+      for (final item in pending) {
+        if (item is! Map) continue;
+        final pid = int.tryParse(item['product_id']?.toString() ?? '') ?? 0;
+        if (pid <= 0) continue;
+        final res = await ApiService().saveSupplierAliasOnServer(
+          supplierName: (item['supplier_name'] ?? '').toString(),
+          rawName: (item['raw_name'] ?? '').toString(),
+          productId: pid,
+          supplierId: int.tryParse(item['supplier_id']?.toString() ?? ''),
+          storeId: int.tryParse(item['store_id']?.toString() ?? ''),
+          buyPrice: double.tryParse(item['buy_price']?.toString() ?? ''),
+          replaceForRawName: item['replace_for_raw_name'] == true,
+        );
+        if (res.isRetryLater) remaining.add(item);
+      }
+      await prefs.setString(_pendingAliasUpsertsKey, jsonEncode(remaining));
+    }
+  }
+
+  // Полная двусторонняя синхронизация с сервером gusar.tj для текущего магазина:
+  // 1) отправляем накопленные локальные изменения (товары, алиасы, удаления)
+  // 2) полностью обновляем ключи текущего store_id с сервера (удаления на сервере удаляются и на телефоне!)
   Future<void> syncFromServer({int? storeId}) async {
     final sid = _resolveStoreId(storeId);
+    final storePrefix = 's$sid::';
+
+    // 1. Сначала отправляем все накопленные офлайн-изменения
+    await flushPendingAliasOps();
+    await ApiService().flushPendingProductUpdates();
+
+    // 2. Получаем актуальный снимок словаря с сервера
     final serverRows = await ApiService().fetchSupplierAliases(storeId: sid);
     if (serverRows.isEmpty) return;
 
@@ -216,24 +402,30 @@ class MatchingService {
           ? row['product_id'] as int
           : int.tryParse(row['product_id']?.toString() ?? '') ?? 0;
       if (pid <= 0 || pid >= 100000000 || (pid >= 101 && pid <= 110)) continue;
+      final supId = int.tryParse(row['supplier_id']?.toString() ?? '') ?? 0;
       final supNorm = normalizeProductNameForMatch((row['supplier_name_norm'] ?? '').toString());
       final rawNorm = normalizeProductNameForMatch((row['raw_name_norm'] ?? row['raw_name'] ?? '').toString());
       if (rawNorm.length < 3) continue;
 
-      final supKey = 's$sid::$supNorm::$rawNorm';
+      if (supId > 0) {
+        final supIdKey = 's$sid::supid::$supId::$rawNorm';
+        grouped.putIfAbsent(supIdKey, () => <int>{}).add(pid);
+      }
+      final supKey = 's$sid::${supNorm.isNotEmpty ? supNorm : 'default'}::$rawNorm';
       final globalKey = 's$sid::global::$rawNorm';
       grouped.putIfAbsent(supKey, () => <int>{}).add(pid);
       grouped.putIfAbsent(globalKey, () => <int>{}).add(pid);
     }
+
+    // Полная замена ключей текущего магазина (то, что удалено на сервере — удаляется и локально)
+    _aliasDictionary.removeWhere((k, _) => k.startsWith(storePrefix));
+    _multiAliases.removeWhere((k, _) => k.startsWith(storePrefix));
 
     for (final entry in grouped.entries) {
       final ids = entry.value.toList();
       _multiAliases[entry.key] = ids;
       if (ids.length == 1) {
         _aliasDictionary[entry.key] = ids.first;
-      } else {
-        // Несколько разных товаров на одно общее название ("сок добрий"): не привязываем вслепую!
-        _aliasDictionary.remove(entry.key);
       }
     }
 
@@ -243,14 +435,47 @@ class MatchingService {
   }
 
   // 2. Сохранение связки в постоянный обучаемый словарь магазина (локально + сервер gusar.tj)
-  Future<void> saveAlias(String supplierName, String rawName, int productId, {int? storeId, int? supplierId}) async {
-    if (productId <= 0 || productId >= 100000000 || (productId >= 101 && productId <= 110)) return;
+  Future<AliasSyncResult> saveAlias(
+    String supplierName,
+    String rawName,
+    int productId, {
+    int? storeId,
+    int? supplierId,
+    double? buyPrice,
+    bool replaceForRawName = false,
+  }) async {
+    if (productId <= 0 || productId >= 100000000 || (productId >= 101 && productId <= 110)) {
+      return const AliasSyncResult(AliasSyncStatus.rejected, error: 'Некорректный ID товара');
+    }
     final sid = _resolveStoreId(storeId);
-
     final key = _buildKey(supplierName, rawName, storeId: sid);
     final globalKey = 's$sid::global::${_normalizeText(rawName)}';
+    final List<String> keysToUpdate = [key, globalKey];
+    if (supplierId != null && supplierId > 0 && supplierId < 1000000) {
+      keysToUpdate.insert(0, _buildSupplierIdKey(supplierId, rawName, storeId: sid));
+    }
 
-    for (final k in [key, globalKey]) {
+    // Сначала отправляем на сервер, чтобы проверки (категория/вес/цена) сработали честно!
+    final syncResult = await ApiService().saveSupplierAliasOnServer(
+      supplierName: supplierName,
+      rawName: rawName,
+      productId: productId,
+      supplierId: supplierId,
+      storeId: sid,
+      buyPrice: buyPrice,
+      replaceForRawName: replaceForRawName,
+    );
+
+    if (syncResult.isRejected) {
+      return syncResult;
+    }
+
+    for (final k in keysToUpdate) {
+      if (replaceForRawName && k != globalKey) {
+        _multiAliases[k] = <int>[productId];
+        _aliasDictionary[k] = productId;
+        continue;
+      }
       final existingList = List<int>.from(_multiAliases[k] ?? <int>[]);
       if (!existingList.contains(productId)) {
         existingList.insert(0, productId);
@@ -259,7 +484,7 @@ class MatchingService {
       if (existingList.length == 1) {
         _aliasDictionary[k] = productId;
       } else {
-        // Обнаружен второй вариант на то же общее название — переводим в режим быстрого выбора!
+        // Обнаружен второй вариант на то же общее название — храним все варианты для 1-тап выбора!
         _aliasDictionary.remove(k);
       }
     }
@@ -268,14 +493,19 @@ class MatchingService {
     await prefs.setString('supplier_aliases_dict', jsonEncode(_aliasDictionary));
     await prefs.setString('supplier_multi_aliases_dict', jsonEncode(_multiAliases));
 
-    // Фоновая синхронизация на сервер gusar.tj (доступно всем устройствам магазина)
-    ApiService().saveSupplierAliasOnServer(
-      supplierName: supplierName,
-      rawName: rawName,
-      productId: productId,
-      supplierId: supplierId,
-      storeId: sid,
-    );
+    if (syncResult.isRetryLater) {
+      await _enqueuePendingAliasUpsert(
+        storeId: sid,
+        supplierName: supplierName,
+        rawName: rawName,
+        productId: productId,
+        supplierId: supplierId,
+        buyPrice: buyPrice,
+        replaceForRawName: replaceForRawName,
+      );
+    }
+
+    return syncResult;
   }
 
   // 3. Запоминание ручного исправления названия (самообучение системы)
@@ -351,26 +581,32 @@ class MatchingService {
 
       if (item.matchedProductId != null) continue;
 
-      // Шаг 1: Проверяем память истории строго в рамках текущего store_id
+      // Шаг 1: Приоритет: supplier_id -> нормализованное имя поставщика -> глобальный ключ
+      final supIdKey = (doc.supplierId != null && doc.supplierId! > 0)
+          ? _buildSupplierIdKey(doc.supplierId!, item.rawName, storeId: sid)
+          : null;
       final key = _buildKey(doc.supplierName, item.rawName, storeId: sid);
       final globalKey = 's$sid::global::${_normalizeText(item.rawName)}';
 
-      // Защита от автопривязки общих названий ("сок добрий"), имеющих 2+ вкусов/товаров:
-      final multiIds = _multiAliases[key] ?? _multiAliases[globalKey];
-      final bool isAmbiguousMultiVariant = multiIds != null && multiIds.length > 1;
+      // Специфическая привязка поставщика ВСЕГДА важнее многовариантного globalKey!
+      int? savedId = (supIdKey != null ? _aliasDictionary[supIdKey] : null) ?? _aliasDictionary[key];
 
-      int? savedId = isAmbiguousMultiVariant ? null : (_aliasDictionary[key] ?? _aliasDictionary[globalKey]);
+      final globalMultiIds = _multiAliases[globalKey];
+      final bool isGlobalAmbiguous = globalMultiIds != null && globalMultiIds.length > 1;
+      if (savedId == null && !isGlobalAmbiguous) {
+        savedId = _aliasDictionary[globalKey];
+      }
 
-      // Если прямого совпадения нет (и название не помечено как многовариантное), ищем по схожести (>= 85%)
-      if (savedId == null && !isAmbiguousMultiVariant) {
+      // Нечёткий поиск по уже выученным синонимам (работает даже при 2+ токенах с единицами вроде "йогурт 330мл")
+      if (savedId == null) {
         final normItem = _normalizeText(item.rawName);
-        final itemTokens = normItem.split(' ').where((t) => t.length > 2).toSet();
+        final itemTokens = normItem.split(' ').where((t) => t.length >= 2).toSet();
         if (itemTokens.length >= 2) {
           double bestScore = 0.0;
           for (var entry in _aliasDictionary.entries) {
             if (!entry.key.startsWith(storePrefix)) continue;
             final keyStr = entry.key.split('::').last;
-            final keyTokens = keyStr.split(' ').where((t) => t.length > 2).toSet();
+            final keyTokens = keyStr.split(' ').where((t) => t.length >= 2).toSet();
             if (keyTokens.length >= 2) {
               final inter = itemTokens.intersection(keyTokens).length;
               final union = itemTokens.union(keyTokens).length;
@@ -403,8 +639,8 @@ class MatchingService {
 
       // Шаг 3: Нечеткое семантическое сопоставление (Fuzzy Match)
       // В приёмке товаров строго требуется точность >= 85%, чтобы конфеты не матчились на шоколад
-      final candidates = getCandidates(item.rawName, storeCatalog, limit: 1);
-      if (candidates.isNotEmpty && candidates.first.score >= 0.85) {
+      final candidates = getCandidates(item.rawName, storeCatalog, limit: 1, storeId: sid, supplierName: doc.supplierName);
+      if (candidates.isNotEmpty && candidates.first.score >= 0.85 && !isGlobalAmbiguous) {
         applyMatch(item, candidates.first.product, confidence: candidates.first.score);
       }
     }

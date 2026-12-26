@@ -10,6 +10,7 @@ import '../services/ocr_service.dart';
 import '../services/matching_service.dart';
 import '../services/api_service.dart';
 import '../services/local_storage_service.dart';
+import '../services/photo_retention_service.dart';
 import '../utils/image_utils.dart';
 import '../utils/top_notification.dart';
 import 'invoice_review_screen.dart';
@@ -131,9 +132,11 @@ class _CameraScannerScreenState extends State<CameraScannerScreen> {
         imageQuality: 90, // Оптимальный баланс: 600-800 КБ, без потери резкости букв и цифр
       );
 
-      if (photo != null && mounted) {
+      if (photo != null) {
+        final durablePath = await PhotoRetentionService().persistPhoto(photo.path, prefix: 'inv');
+        if (!mounted) return;
         setState(() {
-          _capturedPages.add(photo.path);
+          _capturedPages.add(durablePath);
         });
         await _persistCapturedPages();
       }
@@ -152,9 +155,14 @@ class _CameraScannerScreenState extends State<CameraScannerScreen> {
         maxHeight: 2048,
         imageQuality: 90,
       );
-      if (images.isNotEmpty && mounted) {
+      if (images.isNotEmpty) {
+        final durablePaths = await PhotoRetentionService().persistPhotos(
+          images.map((e) => e.path).toList(),
+          prefix: 'inv',
+        );
+        if (!mounted) return;
         setState(() {
-          _capturedPages.addAll(images.map((e) => e.path));
+          _capturedPages.addAll(durablePaths);
         });
         await _persistCapturedPages();
       }
